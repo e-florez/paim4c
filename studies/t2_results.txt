@@ -1,0 +1,5 @@
+DHF E = -461.54332715
+spacing 0.20: shape (57, 57, 69), pops [ 0.71858 17.28142], recovery 1.000000, 1s
+spacing 0.14: shape (81, 81, 98), pops [ 0.71823 17.28177], recovery 1.000000, 2s  max drift vs previous: 0.00035 e
+spacing 0.10: shape (111, 111, 136), pops [ 0.71332 17.28668], recovery 1.000000, 6s  max drift vs previous: 0.00491 e
+spacing 0.07: shape (159, 159, 193), pops [ 0.71871 17.28129], recovery 1.000000, 18s  max drift vs previous: 0.00540 e

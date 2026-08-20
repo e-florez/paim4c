@@ -1,0 +1,23 @@
+
+================ HI (unc-sto-3g, c = c0) ================
+DHF E = -7022.70935024  (63s), nao_2c = 168
+
+-- A. phi assembly discrepancy --
+max|phi_md - phi_paim4| = 3.889e+03 at [0.   0.   3.04] (phi_md there 7.459e+04)
+max relative deviation in bond region: 5.214e-02
+axial extrema (z, value):
+  phi_md   : [(np.float64(1.11464), np.float64(0.122511))]
+  phi_paim4: [(np.float64(1.11464), np.float64(0.122513))]
+  rho_d    : [(np.float64(1.11464), np.float64(0.122514))]
+populations (rho_d integrated):
+  basins from phi_md   : [ 1.11217 52.88783]  recovery 1.000000
+  basins from phi_paim4: [ 1.11217 52.88783]  recovery 1.000000
+  population shift from wrong phi: [0. 0.]
+
+-- B. rho^D small-small spin term --
+max|rho_ss - rho_ss_nospin| = 8.687e+00 at [0.   0.   3.04] (rho_ss there 1.684e+02)
+global integral of the omitted term: 5.034e-13 (divergence: ~0 expected)
+populations, same basins (phi_md), two rho variants:
+  true rho_d     : [ 1.11217 52.88783]
+  PAIM4 rho (A6) : [ 1.11217 52.88783]
+  per-basin shift: [ 0. -0.]

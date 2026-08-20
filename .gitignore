@@ -1,0 +1,28 @@
+# Operating-system and editor files
+.DS_Store
+*.swp
+*~
+
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Builds and editable-install metadata
+build/
+dist/
+*.egg-info/
+
+# Generated scientific artifacts. These may be large and are reproducible.
+*.chk
+*.cube
+*.cube.manifest.json
+*.log
+*.npz
+studies/results/

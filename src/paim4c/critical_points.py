@@ -1,0 +1,418 @@
+"""Independent scalar-field critical-point refinement.
+
+Directional roots are bracketed and bisected using analytic gradients. General
+three-dimensional candidates use a trust-region Newton iteration whose
+Hessian is a step-extrapolated derivative of the same analytic gradient.
+``phi_md`` and ``rho_dirac`` are intentionally passed as separate callables;
+this module has no coincidence path.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+
+from paim4c.grid import CubeGrid
+
+
+FieldGradient = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]
+
+
+class CriticalPointError(ValueError):
+    """A critical point could not be bracketed or refined reliably."""
+
+
+@dataclass(slots=True, frozen=True)
+class HessianEstimate:
+    """Richardson-extrapolated Hessian and discretization estimate."""
+
+    matrix: np.ndarray
+    eigenvalues: np.ndarray
+    max_error: float
+    step: float
+
+
+@dataclass(slots=True, frozen=True)
+class CriticalPoint:
+    """A refined scalar-field stationary point with numerical uncertainty."""
+
+    coordinates: np.ndarray
+    value: float
+    gradient_norm: float
+    hessian: np.ndarray
+    hessian_eigenvalues: np.ndarray
+    uncertainty: float
+    hessian_uncertainty: float
+    rank: int
+    signature: int
+    classification: str
+    method: str
+    iterations: int
+
+
+def _evaluate(
+    field: FieldGradient, points: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    values, gradients = field(np.asarray(points, dtype=float))
+    values = np.asarray(values, dtype=float)
+    gradients = np.asarray(gradients, dtype=float)
+    if values.shape != (points.shape[0],) or gradients.shape != points.shape:
+        raise CriticalPointError(
+            "field must return value shape (n,) and gradient shape (n, 3)"
+        )
+    if not np.all(np.isfinite(values)) or not np.all(np.isfinite(gradients)):
+        raise CriticalPointError("field returned NaN or infinity")
+    return values, gradients
+
+
+def numerical_hessian(
+    field: FieldGradient,
+    point: np.ndarray,
+    *,
+    step: float = 2e-4,
+) -> HessianEstimate:
+    """Differentiate analytic gradients at ``h`` and ``h/2`` and extrapolate."""
+    center = np.asarray(point, dtype=float)
+    if center.shape != (3,) or not np.all(np.isfinite(center)):
+        raise CriticalPointError("point must be one finite Cartesian position")
+    if not np.isfinite(step) or step <= 0.0:
+        raise CriticalPointError("Hessian step must be finite and positive")
+
+    def estimate(h: float) -> np.ndarray:
+        displacements = np.vstack((np.eye(3) * h, -np.eye(3) * h))
+        _, gradients = _evaluate(field, center[None, :] + displacements)
+        result = ((gradients[:3] - gradients[3:]) / (2.0 * h)).T
+        return 0.5 * (result + result.T)
+
+    coarse = estimate(step)
+    fine = estimate(0.5 * step)
+    extrapolated = (4.0 * fine - coarse) / 3.0
+    extrapolated = 0.5 * (extrapolated + extrapolated.T)
+    error = float(np.max(np.abs(extrapolated - fine)))
+    eigenvalues = np.linalg.eigvalsh(extrapolated)
+    return HessianEstimate(
+        matrix=extrapolated,
+        eigenvalues=eigenvalues,
+        max_error=error,
+        step=float(0.5 * step),
+    )
+
+
+def _classification(
+    eigenvalues: np.ndarray, tolerance: float
+) -> tuple[int, int, str]:
+    scale = max(1.0, float(np.max(np.abs(eigenvalues))))
+    threshold = tolerance * scale
+    signs = np.sign(eigenvalues[np.abs(eigenvalues) > threshold]).astype(int)
+    rank = int(signs.size)
+    signature = int(signs.sum())
+    names = {
+        (3, -3): "attractor_(3,-3)",
+        (3, -1): "bond_(3,-1)",
+        (3, 1): "ring_(3,+1)",
+        (3, 3): "cage_(3,+3)",
+    }
+    return (
+        rank,
+        signature,
+        names.get((rank, signature), f"degenerate_({rank},{signature:+d})"),
+    )
+
+
+def _record(
+    field: FieldGradient,
+    coordinates: np.ndarray,
+    *,
+    position_uncertainty: float,
+    hessian_step: float,
+    eigenvalue_tolerance: float,
+    method: str,
+    iterations: int,
+) -> CriticalPoint:
+    values, gradients = _evaluate(field, coordinates[None, :])
+    hessian = numerical_hessian(field, coordinates, step=hessian_step)
+    rank, signature, classification = _classification(
+        hessian.eigenvalues, eigenvalue_tolerance
+    )
+    gradient_norm = float(np.linalg.norm(gradients[0]))
+    min_curvature = float(np.min(np.abs(hessian.eigenvalues)))
+    residual_position = (
+        gradient_norm / min_curvature if min_curvature > 0.0 else np.inf
+    )
+    uncertainty = max(float(position_uncertainty), residual_position)
+    return CriticalPoint(
+        coordinates=coordinates.copy(),
+        value=float(values[0]),
+        gradient_norm=gradient_norm,
+        hessian=hessian.matrix,
+        hessian_eigenvalues=hessian.eigenvalues,
+        uncertainty=uncertainty,
+        hessian_uncertainty=hessian.max_error,
+        rank=rank,
+        signature=signature,
+        classification=classification,
+        method=method,
+        iterations=int(iterations),
+    )
+
+
+def find_axis_brackets(
+    field: FieldGradient,
+    origin: np.ndarray,
+    direction: np.ndarray,
+    interval: tuple[float, float],
+    *,
+    samples: int = 257,
+) -> list[tuple[float, float]]:
+    """Find sign-changing analytic directional-derivative brackets."""
+    start, stop = map(float, interval)
+    axis = np.asarray(direction, dtype=float)
+    base = np.asarray(origin, dtype=float)
+    if base.shape != (3,) or axis.shape != (3,):
+        raise CriticalPointError("origin and direction must have shape (3,)")
+    norm = float(np.linalg.norm(axis))
+    if not np.isfinite(norm) or norm <= 0.0:
+        raise CriticalPointError("direction must be finite and nonzero")
+    if not np.isfinite(start) or not np.isfinite(stop) or stop <= start:
+        raise CriticalPointError("axis interval must be finite and increasing")
+    if (
+        isinstance(samples, bool)
+        or not isinstance(samples, int)
+        or samples < 3
+    ):
+        raise CriticalPointError("samples must be an integer >= 3")
+    axis /= norm
+    parameters = np.linspace(start, stop, samples)
+    _, gradients = _evaluate(field, base + parameters[:, None] * axis)
+    derivatives = gradients @ axis
+    brackets: list[tuple[float, float]] = []
+    for index in range(samples - 1):
+        left = derivatives[index]
+        right = derivatives[index + 1]
+        if left == 0.0:
+            half = 0.5 * (parameters[1] - parameters[0])
+            brackets.append(
+                (parameters[index] - half, parameters[index] + half)
+            )
+        elif left * right < 0.0:
+            brackets.append((parameters[index], parameters[index + 1]))
+    return brackets
+
+
+def refine_axis_root(
+    field: FieldGradient,
+    origin: np.ndarray,
+    direction: np.ndarray,
+    bracket: tuple[float, float],
+    *,
+    coordinate_tolerance: float = 1e-10,
+    gradient_tolerance: float = 1e-8,
+    max_iterations: int = 100,
+    hessian_step: float = 2e-4,
+    eigenvalue_tolerance: float = 1e-10,
+) -> CriticalPoint:
+    """Bisect a bracketed analytic directional derivative and report a CP."""
+    base = np.asarray(origin, dtype=float)
+    axis = np.asarray(direction, dtype=float)
+    if base.shape != (3,) or axis.shape != (3,):
+        raise CriticalPointError("origin and direction must have shape (3,)")
+    axis_norm = float(np.linalg.norm(axis))
+    if not np.isfinite(axis_norm) or axis_norm <= 0.0:
+        raise CriticalPointError("direction must be finite and nonzero")
+    axis /= axis_norm
+    left, right = map(float, bracket)
+    if not np.isfinite(left) or not np.isfinite(right) or right <= left:
+        raise CriticalPointError("root bracket must be finite and increasing")
+    if coordinate_tolerance <= 0.0 or gradient_tolerance <= 0.0:
+        raise CriticalPointError("root tolerances must be positive")
+
+    def derivative(parameter: float) -> float:
+        _, gradients = _evaluate(field, (base + parameter * axis)[None, :])
+        return float(gradients[0] @ axis)
+
+    f_left = derivative(left)
+    f_right = derivative(right)
+    if f_left * f_right > 0.0:
+        raise CriticalPointError(
+            "directional derivative does not change sign across bracket"
+        )
+    iterations = 0
+    while iterations < max_iterations:
+        middle = 0.5 * (left + right)
+        f_middle = derivative(middle)
+        iterations += 1
+        if right - left <= 2.0 * coordinate_tolerance:
+            break
+        if f_middle == 0.0:
+            left = middle - coordinate_tolerance
+            right = middle + coordinate_tolerance
+            break
+        if f_left * f_middle <= 0.0:
+            right = middle
+            f_right = f_middle
+        else:
+            left = middle
+            f_left = f_middle
+    else:
+        raise CriticalPointError(
+            "axis root did not converge within max_iterations"
+        )
+    parameter = 0.5 * (left + right)
+    coordinates = base + parameter * axis
+    record = _record(
+        field,
+        coordinates,
+        position_uncertainty=0.5 * (right - left),
+        hessian_step=hessian_step,
+        eigenvalue_tolerance=eigenvalue_tolerance,
+        method="bracketed_axis_bisection",
+        iterations=iterations,
+    )
+    if record.gradient_norm > gradient_tolerance:
+        raise CriticalPointError(
+            f"refined axis root has |gradient|={record.gradient_norm:.6e}; "
+            "the supplied axis is not a full symmetry constraint"
+        )
+    return record
+
+
+def grid_candidate_seeds(
+    grid: CubeGrid,
+    gradients: np.ndarray,
+    *,
+    merge_radius: float | None = None,
+) -> np.ndarray:
+    """Seed cells in which every Cartesian gradient component spans zero."""
+    array = np.asarray(gradients, dtype=float)
+    if array.shape != (grid.npts, 3) or not np.all(np.isfinite(array)):
+        raise CriticalPointError("grid gradients must have shape (npts, 3)")
+    shaped = array.reshape((*grid.shape, 3))
+    seeds: list[np.ndarray] = []
+    for index in np.ndindex(tuple(item - 1 for item in grid.shape)):
+        i, j, k = index
+        cell = shaped[i : i + 2, j : j + 2, k : k + 2].reshape(8, 3)
+        if np.all(cell.min(axis=0) <= 0.0) and np.all(cell.max(axis=0) >= 0.0):
+            seeds.append(
+                grid.origin
+                + (np.asarray(index, dtype=float) + 0.5) * grid.step
+            )
+    if not seeds:
+        return np.empty((0, 3))
+    radius = (
+        float(np.linalg.norm(grid.step))
+        if merge_radius is None
+        else float(merge_radius)
+    )
+    return _merge_points(np.asarray(seeds), radius)
+
+
+def refine_critical_point(
+    field: FieldGradient,
+    seed: np.ndarray,
+    *,
+    gradient_tolerance: float = 1e-9,
+    trust_radius: float = 0.25,
+    minimum_radius: float = 1e-8,
+    max_iterations: int = 50,
+    hessian_step: float = 2e-4,
+    eigenvalue_tolerance: float = 1e-10,
+) -> CriticalPoint:
+    """Trust-region Newton refinement from a general three-dimensional seed."""
+    point = np.asarray(seed, dtype=float).copy()
+    if point.shape != (3,) or not np.all(np.isfinite(point)):
+        raise CriticalPointError("seed must be one finite Cartesian point")
+    radius = float(trust_radius)
+    if radius <= 0.0 or minimum_radius <= 0.0 or minimum_radius > radius:
+        raise CriticalPointError("invalid trust-region radii")
+    last_correction = np.inf
+    for iteration in range(1, max_iterations + 1):
+        _, gradients = _evaluate(field, point[None, :])
+        norm = float(np.linalg.norm(gradients[0]))
+        if norm <= gradient_tolerance:
+            return _record(
+                field,
+                point,
+                position_uncertainty=max(last_correction, minimum_radius),
+                hessian_step=hessian_step,
+                eigenvalue_tolerance=eigenvalue_tolerance,
+                method="trust_region_newton",
+                iterations=iteration - 1,
+            )
+        hessian = numerical_hessian(field, point, step=hessian_step)
+        try:
+            correction = np.linalg.solve(hessian.matrix, -gradients[0])
+        except np.linalg.LinAlgError as exc:
+            raise CriticalPointError(
+                "singular Hessian during Newton search"
+            ) from exc
+        correction_norm = float(np.linalg.norm(correction))
+        if correction_norm > radius:
+            correction *= radius / correction_norm
+            correction_norm = radius
+        accepted = False
+        trial = correction.copy()
+        trial_radius = radius
+        while trial_radius >= minimum_radius:
+            candidate = point + trial
+            _, candidate_gradient = _evaluate(field, candidate[None, :])
+            if np.linalg.norm(candidate_gradient[0]) < norm:
+                point = candidate
+                last_correction = float(np.linalg.norm(trial))
+                radius = min(trust_radius, 1.5 * trial_radius)
+                accepted = True
+                break
+            trial *= 0.5
+            trial_radius *= 0.5
+        if not accepted:
+            raise CriticalPointError("trust-region search stalled")
+    raise CriticalPointError("critical-point search exceeded max_iterations")
+
+
+def search_critical_points(
+    field: FieldGradient,
+    seeds: np.ndarray,
+    *,
+    merge_radius: float = 1e-6,
+    **refinement_options,
+) -> tuple[CriticalPoint, ...]:
+    """Refine and position-deduplicate an explicit set of 3D seeds."""
+    candidates = np.asarray(seeds, dtype=float)
+    if candidates.ndim != 2 or candidates.shape[1] != 3:
+        raise CriticalPointError("seeds must have shape (n, 3)")
+    records: list[CriticalPoint] = []
+    for seed in candidates:
+        record = refine_critical_point(field, seed, **refinement_options)
+        if all(
+            np.linalg.norm(record.coordinates - prior.coordinates)
+            > merge_radius
+            for prior in records
+        ):
+            records.append(record)
+    return tuple(records)
+
+
+def _merge_points(points: np.ndarray, radius: float) -> np.ndarray:
+    if not np.isfinite(radius) or radius <= 0.0:
+        raise CriticalPointError("merge radius must be finite and positive")
+    remaining = points.copy()
+    centers: list[np.ndarray] = []
+    while remaining.shape[0]:
+        member = np.linalg.norm(remaining - remaining[0], axis=1) <= radius
+        centers.append(remaining[member].mean(axis=0))
+        remaining = remaining[~member]
+    return np.stack(centers)
+
+
+__all__ = [
+    "CriticalPoint",
+    "CriticalPointError",
+    "HessianEstimate",
+    "find_axis_brackets",
+    "grid_candidate_seeds",
+    "numerical_hessian",
+    "refine_axis_root",
+    "refine_critical_point",
+    "search_critical_points",
+]
