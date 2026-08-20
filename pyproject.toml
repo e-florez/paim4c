@@ -19,11 +19,11 @@ dev = [
     "mdformat==0.7.22",
     "mdformat-gfm==1.0.0",
     "mdformat-tables==1.0.0",
-    "mypy>=1.10",
+    "mypy==1.19.1",
     "pre-commit>=3.7",
-    "pytest>=8",
-    "pytest-cov>=5",
-    "ruff>=0.9",
+    "pytest==9.1.1",
+    "pytest-cov==7.1.0",
+    "ruff==0.15.17",
 ]
 
 [build-system]

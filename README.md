@@ -171,7 +171,7 @@ Checkpoint, NPZ, and cube readers verify scientific identity rather than accepti
 
 - [`src/paim4c/`](src/paim4c/) contains the installable package.
 - [`tests/`](tests/) contains [`unit`](tests/unit/) and [`integration`](tests/integration/) tests.
-- [`.github/`](.github/) contains continuous-integration and tagged-delivery automation; see the [`workflow documentation`](.github/workflows/README.md).
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml) define continuous integration and tagged delivery.
 - [`audit/`](audit/) contains the standalone PAIM4-formula audit and retained text results; see its [`README`](audit/README.md).
 - [`studies/`](studies/) contains reproduction and convergence drivers; see its [`README`](studies/README.md) and retained [`NOTES`](studies/NOTES.md).
 - [`pyproject.toml`](pyproject.toml) defines packaging, dependencies, and tool configuration.
@@ -195,7 +195,7 @@ The restored reference environment passes 89 tests with Python 3.12, PySCF 2.14,
 
 Heavy molecular convergence studies are deliberately not part of routine CI.
 
-GitHub Actions runs these gates on Python 3.11 and 3.12 for every push to `main` and every pull request. A separate tagged-delivery workflow builds and validates the source distribution and wheel, retains them as workflow artifacts, and attaches them to a GitHub Release. Tagged delivery is blocked until a `LICENSE` file exists; it does not publish to PyPI. See [`.github/workflows/README.md`](.github/workflows/README.md).
+GitHub Actions runs these gates on Python 3.11 and 3.12 for every push to `main` and every pull request. A separate [tagged-delivery workflow](.github/workflows/release.yml) builds and validates the source distribution and wheel, retains them as workflow artifacts, and attaches them to a GitHub Release. Tagged delivery is blocked until a `LICENSE` file exists; it does not publish to PyPI.
 
 ## Limitations
 
