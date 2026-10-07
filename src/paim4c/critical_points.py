@@ -145,6 +145,14 @@ def _classification(
     )
 
 
+def _newton_step_norm(hessian: np.ndarray, gradient: np.ndarray) -> float:
+    """Return ``|H^-1 g|``; infinite if ``H`` has an exactly zero eigenvalue."""
+    eigenvalues, vectors = np.linalg.eigh(hessian)
+    if np.any(eigenvalues == 0.0):
+        return float(np.inf)
+    return float(np.linalg.norm((vectors.T @ gradient) / eigenvalues))
+
+
 def _record(
     field: FieldGradient,
     coordinates: np.ndarray,
@@ -165,10 +173,7 @@ def _record(
         hessian_error_factor,
     )
     gradient_norm = float(np.linalg.norm(gradients[0]))
-    min_curvature = float(np.min(np.abs(hessian.eigenvalues)))
-    residual_position = (
-        gradient_norm / min_curvature if min_curvature > 0.0 else np.inf
-    )
+    residual_position = _newton_step_norm(hessian.matrix, gradients[0])
     uncertainty = max(float(position_uncertainty), residual_position)
     return CriticalPoint(
         coordinates=coordinates.copy(),
@@ -383,6 +388,11 @@ def refine_critical_point(
     -------
     CriticalPoint
         The refined point with its Hessian, uncertainty and classification.
+        ``uncertainty`` is the largest of the last accepted step, the
+        remaining Newton step ``|H^-1 g|`` and the lower limit
+        ``minimum_radius``. An exact seed therefore reports
+        ``max(|H^-1 g|, minimum_radius)``; the uncertainty is infinite only
+        when the Hessian is singular.
 
     Raises
     ------
@@ -407,7 +417,7 @@ def refine_critical_point(
     if radius <= 0.0 or minimum_radius <= 0.0 or minimum_radius > radius:
         raise CriticalPointError("invalid trust-region radii")
     _check_band(eigenvalue_tolerance, hessian_error_factor)
-    last_correction = np.inf
+    last_correction = 0.0
     for iteration in range(1, max_iterations + 1):
         _, gradients = _evaluate(field, point[None, :])
         norm = float(np.linalg.norm(gradients[0]))

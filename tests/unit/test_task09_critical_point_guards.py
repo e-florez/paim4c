@@ -117,3 +117,22 @@ def test_hessian_error_factor_is_configurable_and_validated():
     for factor in (-1.0, np.inf, np.nan):
         with pytest.raises(critical_points.CriticalPointError):
             refine(factor)
+
+
+@pytest.mark.parametrize("field", [_bond, _soft_maximum])
+def test_exact_seed_reports_finite_uncertainty(field):
+    record = critical_points.refine_critical_point(
+        field, np.zeros(3), minimum_radius=1e-8
+    )
+    assert record.iterations == 0
+    assert record.gradient_norm == 0.0
+    assert record.uncertainty == 1e-8
+
+
+def test_exact_seed_uncertainty_is_infinite_only_for_singular_hessian():
+    record = critical_points.refine_critical_point(
+        _quadratic((1.0, 1.0, 0.0)), np.zeros(3)
+    )
+    assert np.any(record.hessian_eigenvalues == 0.0)
+    assert record.uncertainty == np.inf
+    assert record.classification == "degenerate_(2,+2)"
