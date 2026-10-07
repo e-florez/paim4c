@@ -149,3 +149,132 @@ def test_malformed_magnitude_is_rejected():
             raw_fields._checked_real(
                 values, field_name="grad", positive=False, magnitude=magnitude
             )
+
+
+@pytest.fixture
+def recorded_gate(monkeypatch):
+    """Record the magnitude every reality check receives, then apply it."""
+    calls: dict[str, list[np.ndarray | None]] = {}
+    original = raw_fields._checked_real
+
+    def recording(values, *, field_name, positive, magnitude=None):
+        calls.setdefault(field_name, []).append(magnitude)
+        return original(
+            values,
+            field_name=field_name,
+            positive=positive,
+            magnitude=magnitude,
+        )
+
+    monkeypatch.setattr(raw_fields, "_checked_real", recording)
+    return calls
+
+
+def _expected_pair(gradient, values, weights):
+    products = np.abs(gradient) * np.abs(values)[:, None, :, :]
+    return np.sum(products.sum(axis=3) * weights[None, None, :], axis=2)
+
+
+def test_spinor_and_density_matrix_gradients_pass_summand_magnitude(
+    recorded_gate,
+):
+    rng = np.random.default_rng(11)
+    large, gradient_large = _random_spinors(rng, npoint=25, nstate=5)
+    pseudo, gradient_pseudo = _random_spinors(rng, npoint=25, nstate=5)
+    weights = rng.uniform(0.2, 1.0, size=5)
+
+    raw_fields.evaluate_phi_md(
+        large,
+        pseudo,
+        weights,
+        gradient_large=gradient_large,
+        gradient_pseudo_large=gradient_pseudo,
+    )
+    expected = 2.0 * (
+        _expected_pair(gradient_large, pseudo, weights)
+        + _expected_pair(gradient_pseudo, large, weights)
+        + _expected_pair(gradient_pseudo, pseudo, weights)
+    )
+    (magnitude,) = recorded_gate["grad_phi_md"]
+    assert magnitude is not None
+    np.testing.assert_allclose(magnitude, expected, rtol=1e-12)
+    assert recorded_gate["phi_md"] == [None]
+
+    nbasis, nocc = 6, 3
+    shape = (25, 2, nbasis)
+    basis = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    gradient_shape = (25, 3, 2, nbasis)
+    gradient_basis = rng.normal(size=gradient_shape) + 1j * rng.normal(
+        size=gradient_shape
+    )
+    coefficients = rng.normal(size=(2, nbasis, nocc)) + 1j * rng.normal(
+        size=(2, nbasis, nocc)
+    )
+    occupations = rng.uniform(0.2, 1.0, size=nocc)
+    raw_fields.evaluate_phi_md_from_basis(
+        basis,
+        coefficients[0],
+        coefficients[1],
+        occupations,
+        gradient_common_basis=gradient_basis,
+    )
+    left = coefficients[0] * occupations
+    right = coefficients[1] * occupations
+    matrix = (
+        left @ coefficients[1].conj().T
+        + right @ coefficients[0].conj().T
+        - right @ coefficients[1].conj().T
+    )
+    weight = np.abs(matrix)
+    expected_dm = np.zeros((25, 3))
+    for a in range(3):
+        for s in range(2):
+            left_abs = np.abs(gradient_basis[:, a, s, :])
+            right_abs = np.abs(basis[:, s, :])
+            expected_dm[:, a] += np.einsum(
+                "gm,mn,gn->g", left_abs, weight, right_abs
+            ) + np.einsum("gm,mn,gn->g", right_abs, weight, left_abs)
+    (magnitude_dm,) = recorded_gate["grad_phi_md_dm"]
+    assert magnitude_dm is not None
+    np.testing.assert_allclose(magnitude_dm, expected_dm, rtol=1e-12)
+    assert recorded_gate["phi_md_dm"] == [None]
+
+
+def test_rho_dirac_gradient_passes_summand_magnitude(hf_dhf, recorded_gate):
+    from paim4c import fields, provenance
+
+    mol = hf_dhf.mol
+    points = np.array([[0.1, -0.2, 0.3], [0.0, 0.0, 1.7325], [0.4, 0.1, 2.5]])
+    fields.rho_dirac_gradient(
+        hf_dhf, points, small_basis_convention="physical"
+    )
+
+    light_speed, mass, _ = provenance.resolve_evaluation_constants(
+        hf_dhf, light_speed=None, mass=None
+    )
+    n2c = mol.nao_2c()
+    occupied = np.nonzero(hf_dhf.mo_occ)[0]
+    weights = np.asarray(hf_dhf.mo_occ[occupied], dtype=float)
+    large_c = hf_dhf.mo_coeff[:n2c, occupied]
+    small_c = hf_dhf.mo_coeff[n2c:, occupied] / (2.0 * mass * light_speed)
+    large = (mol.eval_gto("GTOval_spinor", points) @ large_c).transpose(
+        1, 2, 0
+    )
+    small = (mol.eval_gto("GTOval_sp_spinor", points) @ small_c).transpose(
+        1, 2, 0
+    )
+    gradient_large = (
+        mol.eval_gto("GTOval_ip_spinor", points) @ large_c
+    ).transpose(2, 1, 3, 0)
+    gradient_small = (
+        mol.eval_gto("GTOval_ipsp_spinor", points) @ small_c
+    ).transpose(2, 1, 3, 0)
+    expected = 2.0 * (
+        _expected_pair(gradient_large, large, weights)
+        + _expected_pair(gradient_small, small, weights)
+    )
+    (magnitude,) = recorded_gate["grad_rho_dirac"]
+    assert magnitude is not None
+    np.testing.assert_allclose(magnitude, expected, rtol=1e-10)
+    for name in ("rho_dirac", "rho_large", "rho_small"):
+        assert all(item is None for item in recorded_gate[name])

@@ -246,6 +246,23 @@ def _checked_real(
     return real_values
 
 
+def _pair_magnitude(
+    gradient: np.ndarray, values: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Return ``sum_i |w_i| sum_s |d_a x_is| |y_is|``, shape (npoint, 3).
+
+    One conjugate pair ``conj(d_a x) y + conj(y) d_a x`` contributes twice
+    this amount to the summand magnitude of a gradient contraction.
+    """
+    return np.einsum(
+        "gais,gis,i->ga",
+        np.abs(gradient),
+        np.abs(values),
+        np.abs(weights),
+        optimize=True,
+    )
+
+
 def small_component_density_scale(mass: float, light_speed: float) -> float:
     """Return the only permitted external SS scale, ``1/(4 m^2 c^2)``."""
     if not np.isfinite(mass) or mass <= 0.0:
@@ -404,8 +421,16 @@ def evaluate_phi_md(
             optimize=True,
         )
     )
+    magnitude = 2.0 * (
+        _pair_magnitude(gradient_large, pseudo_large, weights)
+        + _pair_magnitude(gradient_pseudo_large, large, weights)
+        + _pair_magnitude(gradient_pseudo_large, pseudo_large, weights)
+    )
     gradient_phi = _checked_real(
-        gradient_complex, field_name="grad_phi_md", positive=False
+        gradient_complex,
+        field_name="grad_phi_md",
+        positive=False,
+        magnitude=magnitude,
     )
     return phi_md, gradient_phi
 
@@ -669,8 +694,27 @@ def _phi_from_common_basis(
         gradient.conj(),
         optimize=True,
     )
+    absolute_basis = np.abs(basis)
+    absolute_gradient = np.abs(gradient)
+    absolute_matrix = np.abs(phi_matrix)
+    magnitude = np.einsum(
+        "gasm,mn,gsn->ga",
+        absolute_gradient,
+        absolute_matrix,
+        absolute_basis,
+        optimize=True,
+    ) + np.einsum(
+        "gsm,mn,gasn->ga",
+        absolute_basis,
+        absolute_matrix,
+        absolute_gradient,
+        optimize=True,
+    )
     gradient_phi = _checked_real(
-        gradient_complex, field_name="grad_phi_md_dm", positive=False
+        gradient_complex,
+        field_name="grad_phi_md_dm",
+        positive=False,
+        magnitude=magnitude,
     )
     return phi_md, gradient_phi
 
