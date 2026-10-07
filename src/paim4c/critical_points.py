@@ -94,7 +94,17 @@ class CriticalPoint:
 def _evaluate(
     field: FieldGradient, points: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    values, gradients = field(np.asarray(points, dtype=float))
+    points = np.asarray(points, dtype=float)
+    try:
+        values, gradients = field(points)
+    except CriticalPointError:
+        raise
+    except (ValueError, ArithmeticError) as exc:
+        raise CriticalPointError(
+            f"field raised {type(exc).__name__} for {points.shape[0]} "
+            f"point(s) centred at {_location(points.mean(axis=0))}: {exc}",
+            kind="invalid_field",
+        ) from exc
     values = np.asarray(values, dtype=float)
     gradients = np.asarray(gradients, dtype=float)
     if values.shape != (points.shape[0],) or gradients.shape != points.shape:
@@ -412,7 +422,16 @@ def _bounds_corners(
 
 
 def _support_value(support: SupportField, point: np.ndarray) -> float:
-    values = np.asarray(support(point[None, :]), dtype=float)
+    try:
+        values = np.asarray(support(point[None, :]), dtype=float)
+    except CriticalPointError:
+        raise
+    except (ValueError, ArithmeticError) as exc:
+        raise CriticalPointError(
+            f"support raised {type(exc).__name__} at {_location(point)}: "
+            f"{exc}",
+            kind="invalid_field",
+        ) from exc
     if values.shape != (1,) or not np.isfinite(values[0]):
         raise CriticalPointError(
             "support must return one finite value per point",
@@ -504,7 +523,8 @@ def refine_critical_point(
     CriticalPointError
         With ``kind`` set to ``invalid_input`` for an invalid seed or
         option; ``invalid_field`` when ``field`` or ``support`` returns a
-        wrong shape or a non-finite value; ``singular_hessian``,
+        wrong shape or a non-finite value, or raises ``ValueError`` or
+        ``ArithmeticError`` (chained as the cause); ``singular_hessian``,
         ``stalled`` or ``max_iterations`` when the Newton search fails; and
         ``left_bounds`` or ``below_support_floor`` when the seed or an
         accepted step leaves ``bounds`` or falls below ``support_floor``.
@@ -1117,7 +1137,10 @@ def critical_point_topology(
     until no new attractor appears. A cage pass then seeds the midpoints of
     all pairs of refined ring points and the molecular centroid, repeating
     while new rings appear. Failed seeds are recorded as ``SeedFailure``,
-    not raised.
+    not raised; this includes a ``ValueError`` or ``ArithmeticError`` from
+    the field during a refinement, recorded as ``invalid_field``. Such an
+    error while sampling the boundary belongs to no seed and is raised as
+    ``CriticalPointError`` with ``kind="invalid_field"``.
 
     Parameters
     ----------

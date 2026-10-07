@@ -352,3 +352,31 @@ def test_support_must_be_explicit():
 def test_topology_rejects_invalid_options(options):
     with pytest.raises(critical_points.CriticalPointError):
         _topology(TETRAHEDRON, 10.0, **options)
+
+
+def test_field_error_near_one_nucleus_is_one_refinement_failure():
+    promolecule = _promolecule(TETRAHEDRON, 10.0)
+
+    def fragile(points):
+        near = np.linalg.norm(points - TETRAHEDRON[0], axis=1) < 0.05
+        if np.any(near):
+            raise ValueError("imaginary residual exceeds the mixed tolerance")
+        return promolecule(points)
+
+    topology = critical_points.critical_point_topology(
+        fragile,
+        TETRAHEDRON,
+        np.ones(4),
+        support=lambda points: promolecule(points)[0],
+    )
+    (failure,) = topology.failed_seeds
+    assert failure.kind == "invalid_field"
+    assert not failure.benign
+    assert topology.refinement_failures == (failure,)
+    assert np.array_equal(failure.seed, TETRAHEDRON[0])
+    assert "field raised ValueError" in failure.message
+    # The other three maxima and every bond, ring and cage are still found.
+    assert tuple(topology.counts) == (3, 6, 4, 1)
+    assert not topology.poincare_hopf_satisfied
+    assert np.isnan(topology.nuclear_displacements[0])
+    assert np.all(np.isfinite(topology.nuclear_displacements[1:]))

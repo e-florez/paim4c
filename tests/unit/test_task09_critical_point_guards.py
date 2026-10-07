@@ -419,3 +419,37 @@ def test_gradient_floor_factor_is_validated():
                 _bond, np.zeros(3), gradient_floor_factor=factor
             )
         assert failure.value.kind == "invalid_input"
+
+
+def _raises_near(centre, error):
+    def field(points):
+        if np.any(np.linalg.norm(points - centre, axis=1) < 0.05):
+            raise error("imaginary residual exceeds the mixed tolerance")
+        return _bond(points)
+
+    return field
+
+
+@pytest.mark.parametrize("error", [ValueError, ZeroDivisionError])
+def test_field_exception_becomes_a_chained_invalid_field(error):
+    with pytest.raises(critical_points.CriticalPointError) as failure:
+        critical_points.refine_critical_point(
+            _raises_near(np.zeros(3), error), np.array([0.1, 0.0, 0.0])
+        )
+    assert failure.value.kind == "invalid_field"
+    assert isinstance(failure.value.__cause__, error)
+    assert f"field raised {error.__name__}" in str(failure.value)
+    assert "centred at (" in str(failure.value)
+
+
+def test_support_exception_becomes_a_chained_invalid_field():
+    def support(points):
+        raise ValueError("imaginary residual exceeds the mixed tolerance")
+
+    with pytest.raises(critical_points.CriticalPointError) as failure:
+        critical_points.refine_critical_point(
+            _bond, np.zeros(3), support=support
+        )
+    assert failure.value.kind == "invalid_field"
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert "support raised ValueError at (" in str(failure.value)
