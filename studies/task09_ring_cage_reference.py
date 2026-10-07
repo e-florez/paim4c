@@ -67,7 +67,7 @@ from pyscf import gto
 from pyscf.lib import param
 
 import paim4c
-from paim4c import critical_points, cube, dhf, fields
+from paim4c import critical_points, dhf, fields
 
 
 FieldGradient = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]
@@ -1551,7 +1551,6 @@ def _metadata(spacings: Sequence[float]) -> dict[str, Any]:
     script = Path(__file__).resolve()
     return {
         "paim4c_file": paim4c.__file__,
-        "paim4c_source_revision": cube._source_tree_revision(),
         "git_head": _git_revision(),
         "script": str(script),
         "script_sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
