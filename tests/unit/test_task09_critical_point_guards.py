@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pickle
+import re
+
 import numpy as np
 import pytest
 
@@ -250,3 +253,203 @@ def test_invalid_acceptance_options_are_rejected(options):
         critical_points.refine_critical_point(
             _slater_diatomic, np.array([0.0, 0.0, 0.8]), **options
         )
+
+
+def _no_root(points):
+    x, y, z = points.T
+    values = x**3 / 3.0 + 1e-2 * x + y**2 + z**2
+    return values, np.column_stack((x**2 + 1e-2, 2.0 * y, 2.0 * z))
+
+
+def _nan_field(points):
+    return np.full(len(points), np.nan), np.zeros_like(points)
+
+
+def _flat_values(points):
+    return np.zeros((len(points), 1)), np.zeros_like(points)
+
+
+_TAIL = np.array([0.0, 0.0, 1.9])
+
+
+@pytest.mark.parametrize(
+    ("field", "seed", "options", "kind"),
+    [
+        (_slater_diatomic, _TAIL, {"bounds": _BOX}, "left_bounds"),
+        (
+            _slater_diatomic,
+            _TAIL,
+            {"support": _slater_density},
+            "below_support_floor",
+        ),
+        (_slater_diatomic, _TAIL, {}, "max_iterations"),
+        (_no_root, np.array([0.5, 0.1, -0.1]), {}, "stalled"),
+        (_quadratic((1.0, 1.0, 0.0)), np.zeros(3), {}, "singular_hessian"),
+        (_bond, np.zeros(3), {"step_tolerance": 0.0}, "invalid_input"),
+        (_bond, np.zeros(2), {}, "invalid_input"),
+        (
+            _bond,
+            np.zeros(3),
+            {"bounds": (np.ones(3), np.zeros(3))},
+            "invalid_input",
+        ),
+        (_nan_field, np.zeros(3), {}, "invalid_field"),
+        (_flat_values, np.zeros(3), {}, "invalid_field"),
+        (
+            _bond,
+            np.zeros(3),
+            {"support": lambda points: np.ones((len(points), 2))},
+            "invalid_field",
+        ),
+    ],
+)
+def test_each_refinement_failure_path_has_a_kind(field, seed, options, kind):
+    with pytest.raises(critical_points.CriticalPointError) as failure:
+        critical_points.refine_critical_point(field, seed, **options)
+    assert failure.value.kind == kind
+
+
+def test_failure_kind_keeps_the_exception_contract():
+    try:
+        critical_points.refine_critical_point(
+            _slater_diatomic, _TAIL, bounds=_BOX
+        )
+    except critical_points.CriticalPointError as exc:
+        caught = exc
+    assert isinstance(caught, ValueError)
+    assert caught.kind == "left_bounds"
+    restored = pickle.loads(pickle.dumps(caught))
+    assert (restored.kind, str(restored)) == (caught.kind, str(caught))
+    assert critical_points.CriticalPointError("bad input").kind == (
+        "invalid_input"
+    )
+    with pytest.raises(ValueError, match="unknown critical-point failure"):
+        critical_points.CriticalPointError("x", kind="vacuum")
+    assert set(critical_points.BENIGN_FAILURE_KINDS) < set(
+        critical_points.FAILURE_KINDS
+    )
+
+
+# A heavy-atom-like maximum: curvature 2 * 5e4 * 1e3 = 1e8 and width 0.02
+# bohr at z = 2.673, plus a soft neighbour at the origin that moves the
+# maximum off the representable centre, as in HBr.
+_HEAVY = np.array([0.0, 0.0, 2.673])
+_HEAVY_SEED = _HEAVY + np.array([1e-3, -2e-3, 1e-3])
+
+
+def _hbr_like(points):
+    offset = points - _HEAVY
+    steep = 5e4 * np.exp(-1e3 * np.sum(offset**2, axis=1))
+    soft = np.exp(-0.5 * np.sum(points**2, axis=1))
+    gradients = (-2e3 * steep)[:, None] * offset - soft[:, None] * points
+    return steep + soft, gradients
+
+
+def test_steep_maximum_is_accepted_at_its_resolvable_gradient():
+    # On 2228e07 this stalled: |g| cannot fall below about 1e-8 here.
+    record = critical_points.refine_critical_point(
+        _hbr_like, _HEAVY_SEED, trust_radius=0.05
+    )
+    assert record.classification == "attractor_(3,-3)"
+    assert np.min(np.abs(record.hessian_eigenvalues)) > 9e7
+    assert 1e-9 < record.gradient_norm <= 10.0 * 2.2205e-16 * 1e8 * 2.673
+    assert record.uncertainty <= 1e-6
+    assert np.linalg.norm(record.coordinates - _HEAVY) <= 1e-9
+
+
+def _stiff_quadratic(points):
+    offset = points - _HEAVY
+    return -5e7 * np.sum(offset**2, axis=1), -1e8 * offset
+
+
+@pytest.mark.parametrize(("multiple", "accepted"), [(0.5, True), (1.5, False)])
+def test_gradient_floor_bounds_acceptance_with_a_tiny_newton_step(
+    multiple, accepted
+):
+    # With max_iterations=0 only the seed is tested. The floor is
+    # 10 * eps * ||H|| * |r| = 10 * eps * 1e8 * 2.673, about 5.9e-7, and
+    # the Newton step |H^-1 g| = |g| / 1e8 is below 1e-14 bohr either way.
+    floor = 10.0 * np.finfo(float).eps * 1e8 * np.linalg.norm(_HEAVY)
+    seed = _HEAVY + np.array([multiple * floor / 1e8, 0.0, 0.0])
+    if accepted:
+        record = critical_points.refine_critical_point(
+            _stiff_quadratic, seed, max_iterations=0
+        )
+        assert record.gradient_norm > 1e-9
+        assert record.classification == "attractor_(3,-3)"
+        return
+    with pytest.raises(critical_points.CriticalPointError) as failure:
+        critical_points.refine_critical_point(
+            _stiff_quadratic, seed, max_iterations=0
+        )
+    assert failure.value.kind == "max_iterations"
+    assert re.search(
+        r"\|g\|=8\.90\de-07 \(limit 5\.93\de-07\), \|H\^-1 g\|=8\.90\de-15",
+        str(failure.value),
+    )
+
+
+def test_gradient_within_floor_is_rejected_when_newton_step_is_large():
+    # Stiff x and y raise the floor to about 6e-7, but the soft z direction
+    # has no root: |g_z| = 1e-2 * (dz^2 + 1e-6) >= 1e-8 stays within the
+    # floor while |H^-1 g| exceeds step_tolerance.
+    def no_soft_root(points):
+        x, y, dz = (points - _HEAVY).T
+        values = -5e7 * (x**2 + y**2) + 1e-2 * (dz**3 / 3.0 + 1e-6 * dz)
+        gradients = np.column_stack(
+            (-1e8 * x, -1e8 * y, 1e-2 * (dz**2 + 1e-6))
+        )
+        return values, gradients
+
+    with pytest.raises(critical_points.CriticalPointError) as failure:
+        critical_points.refine_critical_point(
+            no_soft_root, _HEAVY + np.array([1e-4, 0.0, 1e-3])
+        )
+    assert failure.value.kind in (
+        "stalled",
+        "max_iterations",
+        "singular_hessian",
+    )
+
+
+def test_gradient_floor_factor_is_validated():
+    for factor in (-1.0, np.inf, np.nan):
+        with pytest.raises(critical_points.CriticalPointError) as failure:
+            critical_points.refine_critical_point(
+                _bond, np.zeros(3), gradient_floor_factor=factor
+            )
+        assert failure.value.kind == "invalid_input"
+
+
+def _raises_near(centre, error):
+    def field(points):
+        if np.any(np.linalg.norm(points - centre, axis=1) < 0.05):
+            raise error("imaginary residual exceeds the mixed tolerance")
+        return _bond(points)
+
+    return field
+
+
+@pytest.mark.parametrize("error", [ValueError, ZeroDivisionError])
+def test_field_exception_becomes_a_chained_invalid_field(error):
+    with pytest.raises(critical_points.CriticalPointError) as failure:
+        critical_points.refine_critical_point(
+            _raises_near(np.zeros(3), error), np.array([0.1, 0.0, 0.0])
+        )
+    assert failure.value.kind == "invalid_field"
+    assert isinstance(failure.value.__cause__, error)
+    assert f"field raised {error.__name__}" in str(failure.value)
+    assert "centred at (" in str(failure.value)
+
+
+def test_support_exception_becomes_a_chained_invalid_field():
+    def support(points):
+        raise ValueError("imaginary residual exceeds the mixed tolerance")
+
+    with pytest.raises(critical_points.CriticalPointError) as failure:
+        critical_points.refine_critical_point(
+            _bond, np.zeros(3), support=support
+        )
+    assert failure.value.kind == "invalid_field"
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert "support raised ValueError at (" in str(failure.value)
