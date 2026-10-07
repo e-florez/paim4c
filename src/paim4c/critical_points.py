@@ -24,6 +24,8 @@ from paim4c.grid import CubeGrid
 FieldGradient = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]
 SupportField = Callable[[np.ndarray], np.ndarray]
 
+_EPS = float(np.finfo(float).eps)
+
 
 FailureKind = Literal[
     "left_bounds",
@@ -429,6 +431,7 @@ def refine_critical_point(
     *,
     gradient_tolerance: float = 1e-9,
     step_tolerance: float = 1e-6,
+    gradient_floor_factor: float = 10.0,
     support: SupportField | None = None,
     support_floor: float = 1e-6,
     support_rtol: float = 1e-6,
@@ -449,9 +452,14 @@ def refine_critical_point(
     seed : np.ndarray
         Starting Cartesian position in bohr, shape ``(3,)``.
     gradient_tolerance : float
-        Largest accepted gradient norm.
+        Largest accepted gradient norm, unless the resolvable level below is
+        larger.
     step_tolerance : float
         Largest accepted remaining Newton step ``|H^-1 g|`` in bohr.
+    gradient_floor_factor : float
+        Multiple ``c`` of ``eps * ||H||_2 * max(1, |r|)``, the smallest
+        gradient norm that the coordinates can resolve, used as a floor
+        under ``gradient_tolerance``.
     support : SupportField or None
         Optional non-negative scale field ``support(points) -> values``, for
         example ``rho_dirac`` when refining ``phi_md``. ``None`` applies no
@@ -505,9 +513,19 @@ def refine_critical_point(
 
     Notes
     -----
-    A point is accepted only when ``|g| <= gradient_tolerance`` and
-    ``|H^-1 g| <= step_tolerance``, and, with ``support``, when
-    ``|g| / support <= support_rtol``. The Newton-step criterion rejects
+    A point is accepted only when ``|H^-1 g| <= step_tolerance`` and
+    ``|g| <= max(gradient_tolerance, c * eps * ||H||_2 * max(1, |r|))``,
+    and, with ``support``, when ``|g| / support <= support_rtol``. The
+    floor is the resolvable gradient: coordinates are quantised at about
+    ``eps * max(1, |r|)``, so near a heavy nucleus, where ``||H||_2`` reaches
+    1e8 or more, ``|g|`` cannot fall below about ``eps * ||H||_2 * |r|``
+    and an absolute ``gradient_tolerance`` would be unreachable. Measured
+    over the 27 points within one ulp of converged nuclear maxima of
+    H2O, C3H6, P4, HBr and HI, ``|g|`` stayed below 1.1 times that level,
+    so the default ``c = 10`` leaves a margin of about 9. These criteria
+    are checked before every step, so a trust-region stall happens only at
+    a point that fails them and is reported as ``stalled``. The
+    Newton-step criterion remains the primary test. It rejects
     exponential tails without a floor: for ``f ~ exp(-a r)`` the remaining
     step is ``|H^-1 g| = 1/a`` at any distance, although ``|g|`` itself falls
     below any absolute tolerance. A molecular density decays with
@@ -541,6 +559,11 @@ def refine_critical_point(
                 "gradient and step tolerances must be finite and positive",
                 kind="invalid_input",
             )
+    if not np.isfinite(gradient_floor_factor) or gradient_floor_factor < 0.0:
+        raise CriticalPointError(
+            "gradient_floor_factor must be finite and non-negative",
+            kind="invalid_input",
+        )
     if support is not None and not (
         np.isfinite(support_floor)
         and support_floor >= 0.0
@@ -583,9 +606,14 @@ def refine_critical_point(
         norm = float(np.linalg.norm(gradient))
         hessian = numerical_hessian(field, point, step=hessian_step)
         newton_norm = _newton_step_norm(hessian.matrix, gradient)
-        converged = (
-            norm <= gradient_tolerance and newton_norm <= step_tolerance
+        resolvable = (
+            gradient_floor_factor
+            * _EPS
+            * float(np.max(np.abs(hessian.eigenvalues)))
+            * max(1.0, float(np.linalg.norm(point)))
         )
+        gradient_limit = max(gradient_tolerance, resolvable)
+        converged = norm <= gradient_limit and newton_norm <= step_tolerance
         if scale is not None:
             converged = converged and norm <= support_rtol * scale
         if converged:
@@ -601,8 +629,8 @@ def refine_critical_point(
                 hessian=hessian,
             )
         state = (
-            f"at {_location(point)} with |g|={norm:.3e}, "
-            f"|H^-1 g|={newton_norm:.3e}, "
+            f"at {_location(point)} with |g|={norm:.3e} "
+            f"(limit {gradient_limit:.3e}), |H^-1 g|={newton_norm:.3e}, "
             f"min |lambda|={np.min(np.abs(hessian.eigenvalues)):.3e}"
         )
         if iterations >= max_iterations:
