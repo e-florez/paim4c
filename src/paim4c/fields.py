@@ -344,11 +344,17 @@ def rho_dirac_gradient(
             large_gradient_complex
             + metadata.density_scale * small_gradient_complex
         )
+        magnitude = 2.0 * (
+            raw_fields._pair_magnitude(gradient_large, large, occupations)
+            + metadata.density_scale
+            * raw_fields._pair_magnitude(gradient_small, small, occupations)
+        )
         values[lo:hi] = density.rho_dirac
         gradients[lo:hi] = raw_fields._checked_real(
             gradient_complex,
             field_name="grad_rho_dirac",
             positive=False,
+            magnitude=magnitude,
         )
     return values, gradients
 

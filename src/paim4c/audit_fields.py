@@ -194,10 +194,20 @@ def phi_paim4_gradient(
                 optimize=True,
             )
         )
+        # The 1/2-weighted cross pairs contribute once, the others twice.
+        magnitude = (
+            2.0
+            * raw_fields._pair_magnitude(gradient_large, large, occupations)
+            + raw_fields._pair_magnitude(gradient_large, pseudo, occupations)
+            + raw_fields._pair_magnitude(gradient_pseudo, large, occupations)
+            + 2.0
+            * raw_fields._pair_magnitude(gradient_pseudo, pseudo, occupations)
+        )
         gradients[lo:hi] = raw_fields._checked_real(
             gradient_complex,
             field_name="grad_phi_paim4",
             positive=False,
+            magnitude=magnitude,
         )
     return values, gradients
 

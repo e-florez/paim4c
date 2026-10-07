@@ -150,20 +150,89 @@ def _gradient(
 
 
 def _checked_real(
-    values: np.ndarray, *, field_name: str, positive: bool
+    values: np.ndarray,
+    *,
+    field_name: str,
+    positive: bool,
+    magnitude: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Apply the contract's mixed reality and optional positivity checks."""
+    """Apply the contract's mixed reality and optional positivity checks.
+
+    Parameters
+    ----------
+    values : np.ndarray
+        Complex contraction whose exact value is real.
+    field_name : str
+        Name reported in errors.
+    positive : bool
+        Whether the real part must also be non-negative.
+    magnitude : np.ndarray, optional
+        Summand magnitude of ``values``, with the same shape: for every
+        entry, the sum of ``|t_k|`` over the terms ``t_k`` of the
+        contraction whose exact sum is real. When given, the imaginary
+        residual is compared with ``REALITY_TOL * max(1, magnitude)``
+        instead of ``REALITY_TOL * max(1, |values|)``.
+
+    Returns
+    -------
+    np.ndarray
+        The real part of ``values``.
+
+    Raises
+    ------
+    ValueError
+        If a value is not finite, the imaginary residual exceeds the
+        tolerance, a positive field is negative beyond the tolerance, or
+        ``magnitude`` is malformed.
+
+    Notes
+    -----
+    A contraction such as ``sum_k conj(a_k) b_k + conj(b_k) a_k`` is real
+    in exact arithmetic for any inputs, so its computed imaginary part is
+    summation roundoff, bounded by about ``n u sum_k |t_k|`` for ``n``
+    terms and unit roundoff ``u``. The bound scales with the summand
+    magnitude, not with the result. A gradient component that cancels, by
+    symmetry or at a critical point near a heavy nucleus, can be many
+    orders of magnitude smaller than its terms, and the value scale then
+    rejects pure roundoff. Comparing with the summand magnitude restores
+    the scale of the bound without loosening the gate: a missing complex
+    conjugate or a mispaired term leaves an imaginary part of the order of
+    the magnitude itself, far above ``REALITY_TOL``. For a sum of
+    non-negative terms, such as a density, the magnitude equals
+    ``|values|`` and both scales coincide.
+    """
     values = np.asarray(values)
     if not np.all(np.isfinite(values)):
         raise ValueError(f"{field_name} contains a non-finite value")
-    scale = np.maximum(1.0, np.abs(values))
-    residual = np.abs(values.imag)
-    if np.any(residual > REALITY_TOL * scale):
-        normalized = residual / scale
-        raise ValueError(
-            f"{field_name} imaginary residual exceeds the 5e-13 mixed "
-            f"tolerance (maximum {np.max(normalized):.6e})"
-        )
+    if magnitude is None:
+        scale = np.maximum(1.0, np.abs(values))
+        residual = np.abs(values.imag)
+        if np.any(residual > REALITY_TOL * scale):
+            normalized = residual / scale
+            raise ValueError(
+                f"{field_name} imaginary residual exceeds the 5e-13 mixed "
+                f"tolerance (maximum {np.max(normalized):.6e})"
+            )
+    else:
+        summands = np.asarray(magnitude)
+        if summands.shape != values.shape:
+            raise ValueError(
+                f"{field_name} magnitude shape {summands.shape} does not "
+                f"match value shape {values.shape}"
+            )
+        if np.iscomplexobj(summands) or not np.all(np.isfinite(summands)):
+            raise ValueError(f"{field_name} magnitude must be finite real")
+        if np.any(summands < 0.0):
+            raise ValueError(f"{field_name} magnitude must be non-negative")
+        scale = np.maximum(1.0, summands)
+        residual = np.abs(values.imag)
+        if np.any(residual > REALITY_TOL * scale):
+            normalized = residual / scale
+            raise ValueError(
+                f"{field_name} imaginary residual exceeds the 5e-13 "
+                "tolerance relative to max(1, summand magnitude) "
+                f"(maximum {np.max(normalized):.6e})"
+            )
     real_values = values.real
     if positive:
         local_scale = np.maximum(1.0, np.abs(real_values))
@@ -175,6 +244,23 @@ def _checked_real(
                 f"(minimum margin {margin:.6e})"
             )
     return real_values
+
+
+def _pair_magnitude(
+    gradient: np.ndarray, values: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Return ``sum_i |w_i| sum_s |d_a x_is| |y_is|``, shape (npoint, 3).
+
+    One conjugate pair ``conj(d_a x) y + conj(y) d_a x`` contributes twice
+    this amount to the summand magnitude of a gradient contraction.
+    """
+    return np.einsum(
+        "gais,gis,i->ga",
+        np.abs(gradient),
+        np.abs(values),
+        np.abs(weights),
+        optimize=True,
+    )
 
 
 def small_component_density_scale(mass: float, light_speed: float) -> float:
@@ -335,8 +421,16 @@ def evaluate_phi_md(
             optimize=True,
         )
     )
+    magnitude = 2.0 * (
+        _pair_magnitude(gradient_large, pseudo_large, weights)
+        + _pair_magnitude(gradient_pseudo_large, large, weights)
+        + _pair_magnitude(gradient_pseudo_large, pseudo_large, weights)
+    )
     gradient_phi = _checked_real(
-        gradient_complex, field_name="grad_phi_md", positive=False
+        gradient_complex,
+        field_name="grad_phi_md",
+        positive=False,
+        magnitude=magnitude,
     )
     return phi_md, gradient_phi
 
@@ -600,8 +694,27 @@ def _phi_from_common_basis(
         gradient.conj(),
         optimize=True,
     )
+    absolute_basis = np.abs(basis)
+    absolute_gradient = np.abs(gradient)
+    absolute_matrix = np.abs(phi_matrix)
+    magnitude = np.einsum(
+        "gasm,mn,gsn->ga",
+        absolute_gradient,
+        absolute_matrix,
+        absolute_basis,
+        optimize=True,
+    ) + np.einsum(
+        "gsm,mn,gasn->ga",
+        absolute_basis,
+        absolute_matrix,
+        absolute_gradient,
+        optimize=True,
+    )
     gradient_phi = _checked_real(
-        gradient_complex, field_name="grad_phi_md_dm", positive=False
+        gradient_complex,
+        field_name="grad_phi_md_dm",
+        positive=False,
+        magnitude=magnitude,
     )
     return phi_md, gradient_phi
 
