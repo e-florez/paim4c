@@ -108,28 +108,35 @@ def test_missing_conjugate_is_rejected_under_the_summand_scale():
 @pytest.mark.parametrize("positive", [True, False])
 def test_gate_without_magnitude_is_unchanged(positive):
     rng = np.random.default_rng(7)
-    scale = np.maximum(1.0, rng.lognormal(sigma=4.0, size=200))
-    real = np.abs(rng.normal(size=200)) * scale
-    passing = real + 1j * 0.9 * raw_fields.REALITY_TOL * scale
+    real = np.abs(rng.normal(size=200)) * rng.lognormal(sigma=4.0, size=200)
+    limit = raw_fields.REALITY_TOL * np.maximum(1.0, real)
+    passing = real + 1j * 0.9 * limit
     failing = passing.copy()
-    failing[17] += 1j * 0.2 * raw_fields.REALITY_TOL * scale[17]
+    failing[17] = real[17] + 1j * 1.2 * limit[17]
     negative = passing.copy()
-    negative[3] = -1.5 * raw_fields.REALITY_TOL * max(1.0, abs(real[3]))
+    negative[3] = -1.5 * raw_fields.REALITY_TOL + 0.0j
 
-    for values in (passing, failing, negative):
-        try:
-            expected = _reference_checked_real(
-                values, field_name="rho", positive=positive
-            )
-        except ValueError as exc:
-            message = str(exc)
+    cases = (
+        (passing, False),
+        (failing, True),
+        (negative, positive),
+    )
+    for values, rejected in cases:
+        if rejected:
+            with pytest.raises(ValueError) as reference:
+                _reference_checked_real(
+                    values, field_name="rho", positive=positive
+                )
             for keywords in ({}, {"magnitude": None}):
                 with pytest.raises(ValueError) as raised:
                     raw_fields._checked_real(
                         values, field_name="rho", positive=positive, **keywords
                     )
-                assert str(raised.value) == message
+                assert str(raised.value) == str(reference.value)
             continue
+        expected = _reference_checked_real(
+            values, field_name="rho", positive=positive
+        )
         for keywords in ({}, {"magnitude": None}):
             actual = raw_fields._checked_real(
                 values, field_name="rho", positive=positive, **keywords
