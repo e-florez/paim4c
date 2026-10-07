@@ -60,8 +60,15 @@ def test_summand_scale_accepts_cancelled_roundoff_rejected_by_value_scale():
     )
     assert accepted.tobytes() == values.real.tobytes()
 
-    # The scale is max(1, magnitude): a magnitude below 1 does not relax
-    # the absolute floor, and a residual above 5e-13 of the magnitude fails.
+    # The scale is max(1, magnitude). Below 1 the absolute floor applies in
+    # both directions, and a residual above 5e-13 of the magnitude fails.
+    floored = raw_fields._checked_real(
+        np.array([[4e-13j, 1.5, -2.0]]),
+        field_name="grad",
+        positive=False,
+        magnitude=np.array([[1e-3, 2.0, 3.0]]),
+    )
+    assert floored.tobytes() == np.array([[0.0, 1.5, -2.0]]).tobytes()
     with pytest.raises(ValueError, match="summand magnitude"):
         raw_fields._checked_real(
             values,
