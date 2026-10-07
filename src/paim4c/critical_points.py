@@ -9,10 +9,14 @@ this module has no coincidence path.
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
+from pyscf.data import elements
+from pyscf.data import radii as pyscf_radii
 
 from paim4c.grid import CubeGrid
 
@@ -615,6 +619,237 @@ def search_critical_points(
     return tuple(records)
 
 
+SEED_KINDS = ("nuclei", "pairs", "triangles", "tetrahedra", "rings")
+
+
+@dataclass(slots=True, frozen=True)
+class StructuralSeeds:
+    """Geometric critical-point seeds built from a cutoff graph of atoms.
+
+    Two atoms are bonded in the cutoff graph when their distance is below
+    ``scale * (r_i + r_j)``. Each array has shape ``(m, 3)`` in bohr.
+    """
+
+    nuclei: np.ndarray
+    pairs: np.ndarray
+    triangles: np.ndarray
+    tetrahedra: np.ndarray
+    rings: np.ndarray
+    edges: tuple[tuple[int, int], ...]
+    cycles: tuple[tuple[int, ...], ...]
+
+    def select(self, kinds: Iterable[str] = SEED_KINDS) -> np.ndarray:
+        """Concatenate the seeds of the requested kinds in ``SEED_KINDS``."""
+        chosen = tuple(kinds)
+        unknown = set(chosen) - set(SEED_KINDS)
+        if unknown:
+            raise CriticalPointError(f"unknown seed kinds {sorted(unknown)}")
+        arrays = [getattr(self, kind) for kind in SEED_KINDS if kind in chosen]
+        return np.vstack([np.empty((0, 3)), *arrays])
+
+
+def _centroids(
+    coordinates: np.ndarray, groups: Iterable[tuple[int, ...]]
+) -> np.ndarray:
+    members = [coordinates[list(group)].mean(axis=0) for group in groups]
+    return np.asarray(members, dtype=float).reshape(-1, 3)
+
+
+def _shortest_path_tree(
+    adjacency: list[list[int]], root: int
+) -> dict[int, int]:
+    parent = {root: root}
+    queue = deque([root])
+    while queue:
+        vertex = queue.popleft()
+        for neighbour in adjacency[vertex]:
+            if neighbour not in parent:
+                parent[neighbour] = vertex
+                queue.append(neighbour)
+    return parent
+
+
+def _path_to_root(parent: dict[int, int], vertex: int) -> list[int]:
+    path = [vertex]
+    while parent[path[-1]] != path[-1]:
+        path.append(parent[path[-1]])
+    return path
+
+
+def _minimum_cycle_basis(
+    count: int, edges: tuple[tuple[int, int], ...]
+) -> list[tuple[int, ...]]:
+    """Return a minimum cycle basis by member count.
+
+    Horton's candidate set (a shortest path from every root to both ends of
+    every edge) contains a minimum cycle basis; candidates are taken in
+    order of size and kept when independent over GF(2).
+    """
+    adjacency: list[list[int]] = [[] for _ in range(count)]
+    for first, second in edges:
+        adjacency[first].append(second)
+        adjacency[second].append(first)
+    edge_bits = {
+        frozenset(edge): 1 << index for index, edge in enumerate(edges)
+    }
+    components = sum(
+        1
+        for root in range(count)
+        if min(_shortest_path_tree(adjacency, root)) == root
+    )
+    dimension = len(edges) - count + components
+    candidates: dict[int, tuple[int, ...]] = {}
+    for root in range(count):
+        parent = _shortest_path_tree(adjacency, root)
+        for first, second in edges:
+            if first not in parent:
+                continue
+            to_first = _path_to_root(parent, first)
+            to_second = _path_to_root(parent, second)
+            if set(to_first) & set(to_second) != {root}:
+                continue
+            cycle = tuple(reversed(to_first)) + tuple(to_second[:-1])
+            if len(cycle) < 3:
+                continue
+            bits = 0
+            for index, vertex in enumerate(cycle):
+                bits ^= edge_bits[frozenset((vertex, cycle[index - 1]))]
+            candidates.setdefault(bits, cycle)
+    basis: dict[int, int] = {}
+    cycles: list[tuple[int, ...]] = []
+    for bits, cycle in sorted(
+        candidates.items(), key=lambda item: (len(item[1]), item[1])
+    ):
+        vector = bits
+        while vector:
+            pivot = vector.bit_length() - 1
+            if pivot not in basis:
+                basis[pivot] = vector
+                cycles.append(cycle)
+                break
+            vector ^= basis[pivot]
+        if len(cycles) == dimension:
+            break
+    return cycles
+
+
+def structural_seeds(
+    atom_coords: np.ndarray,
+    radii: np.ndarray,
+    *,
+    scale: float = 1.3,
+    max_ring_size: int = 8,
+) -> StructuralSeeds:
+    """Build nuclear, pair, triangle, tetrahedron and ring seeds.
+
+    Parameters
+    ----------
+    atom_coords : np.ndarray
+        Atomic positions in bohr, shape ``(n, 3)``.
+    radii : np.ndarray
+        Atomic radii in bohr, shape ``(n,)``.
+    scale : float
+        Two atoms are bonded when closer than ``scale * (r_i + r_j)``.
+    max_ring_size : int
+        Largest member count of a ring in the minimum cycle basis that is
+        seeded at its centroid.
+
+    Returns
+    -------
+    StructuralSeeds
+        Nuclei, pair midpoints, and the centroids of triangles, tetrahedra
+        (3- and 4-cliques of the cutoff graph) and of the rings of a minimum
+        cycle basis.
+
+    Raises
+    ------
+    CriticalPointError
+        If the coordinates, radii or options are invalid.
+    """
+    coordinates = np.asarray(atom_coords, dtype=float)
+    sizes = np.asarray(radii, dtype=float)
+    if (
+        coordinates.ndim != 2
+        or coordinates.shape[1] != 3
+        or coordinates.shape[0] == 0
+        or not np.all(np.isfinite(coordinates))
+    ):
+        raise CriticalPointError(
+            "atom_coords must be finite with shape (n, 3)"
+        )
+    if sizes.shape != (coordinates.shape[0],) or not np.all(
+        np.isfinite(sizes) & (sizes > 0.0)
+    ):
+        raise CriticalPointError("radii must be finite, positive, shape (n,)")
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise CriticalPointError("scale must be finite and positive")
+    if isinstance(max_ring_size, bool) or not isinstance(max_ring_size, int):
+        raise CriticalPointError("max_ring_size must be an integer")
+    count = coordinates.shape[0]
+    distances = np.linalg.norm(
+        coordinates[:, None, :] - coordinates[None, :, :], axis=2
+    )
+    bonded = distances < scale * (sizes[:, None] + sizes[None, :])
+    np.fill_diagonal(bonded, False)
+    neighbours = [set(np.flatnonzero(row).tolist()) for row in bonded]
+    edges = tuple(
+        (first, second)
+        for first in range(count)
+        for second in sorted(neighbours[first])
+        if second > first
+    )
+    triangles = [
+        (first, second, third)
+        for first, second in edges
+        for third in sorted(neighbours[first] & neighbours[second])
+        if third > second
+    ]
+    tetrahedra = [
+        (*triangle, fourth)
+        for triangle in triangles
+        for fourth in sorted(
+            neighbours[triangle[0]]
+            & neighbours[triangle[1]]
+            & neighbours[triangle[2]]
+        )
+        if fourth > triangle[2]
+    ]
+    cycles = tuple(
+        cycle
+        for cycle in _minimum_cycle_basis(count, edges)
+        if len(cycle) <= max_ring_size
+    )
+    return StructuralSeeds(
+        nuclei=coordinates.copy(),
+        pairs=_centroids(coordinates, edges),
+        triangles=_centroids(coordinates, triangles),
+        tetrahedra=_centroids(coordinates, tetrahedra),
+        rings=_centroids(coordinates, cycles),
+        edges=edges,
+        cycles=cycles,
+    )
+
+
+def covalent_radii(mol) -> np.ndarray:
+    """Return PySCF covalent radii in bohr for the atoms of ``mol``.
+
+    Elements are taken from the atom symbols, so ECP atoms keep the radius
+    of their element.
+    """
+    numbers = [
+        elements.charge(mol.atom_pure_symbol(index))
+        for index in range(mol.natm)
+    ]
+    return np.asarray(pyscf_radii.COVALENT[numbers], dtype=float)
+
+
+def molecular_structural_seeds(mol, *, scale: float = 1.3) -> StructuralSeeds:
+    """Build ``structural_seeds`` from a PySCF molecule in bohr."""
+    return structural_seeds(
+        mol.atom_coords(unit="Bohr"), covalent_radii(mol), scale=scale
+    )
+
+
 def _merge_points(points: np.ndarray, radius: float) -> np.ndarray:
     if not np.isfinite(radius) or radius <= 0.0:
         raise CriticalPointError("merge radius must be finite and positive")
@@ -628,13 +863,18 @@ def _merge_points(points: np.ndarray, radius: float) -> np.ndarray:
 
 
 __all__ = [
+    "SEED_KINDS",
     "CriticalPoint",
     "CriticalPointError",
     "HessianEstimate",
+    "StructuralSeeds",
+    "covalent_radii",
     "find_axis_brackets",
     "grid_candidate_seeds",
+    "molecular_structural_seeds",
     "numerical_hessian",
     "refine_axis_root",
     "refine_critical_point",
     "search_critical_points",
+    "structural_seeds",
 ]
