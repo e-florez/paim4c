@@ -292,3 +292,37 @@ def test_rho_dirac_gradient_passes_summand_magnitude(hf_dhf, recorded_gate):
     np.testing.assert_allclose(magnitude, expected, rtol=1e-10)
     for name in ("rho_dirac", "rho_large", "rho_small"):
         assert all(item is None for item in recorded_gate[name])
+
+
+def test_audit_phi_paim4_gradient_passes_summand_magnitude(
+    hf_dhf, recorded_gate
+):
+    from paim4c import audit_fields
+
+    mol = hf_dhf.mol
+    points = np.array([[0.1, -0.2, 0.3], [0.0, 0.0, 1.7325], [0.4, 0.1, 2.5]])
+    audit_fields.phi_paim4_gradient(hf_dhf, points)
+
+    n2c = mol.nao_2c()
+    occupied = np.nonzero(hf_dhf.mo_occ)[0]
+    weights = np.asarray(hf_dhf.mo_occ[occupied], dtype=float)
+    large_c = hf_dhf.mo_coeff[:n2c, occupied]
+    pseudo_c = hf_dhf.mo_coeff[n2c:, occupied]
+    ao = mol.eval_gto("GTOval_spinor", points)
+    ao_gradient = mol.eval_gto("GTOval_ip_spinor", points)
+    large = (ao @ large_c).transpose(1, 2, 0)
+    pseudo = (ao @ pseudo_c).transpose(1, 2, 0)
+    gradient_large = (ao_gradient @ large_c).transpose(2, 1, 3, 0)
+    gradient_pseudo = (ao_gradient @ pseudo_c).transpose(2, 1, 3, 0)
+    # Pairs inside the 1/2-weighted cross term count once, the others twice.
+    expected = (
+        2.0 * _expected_pair(gradient_large, large, weights)
+        + _expected_pair(gradient_large, pseudo, weights)
+        + _expected_pair(gradient_pseudo, large, weights)
+        + 2.0 * _expected_pair(gradient_pseudo, pseudo, weights)
+    )
+    (magnitude,) = recorded_gate["grad_phi_paim4"]
+    assert magnitude is not None
+    np.testing.assert_allclose(magnitude, expected, rtol=1e-12)
+    for name in ("phi_paim4_cross", "rho_schrodinger"):
+        assert all(item is None for item in recorded_gate[name])
