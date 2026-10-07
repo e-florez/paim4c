@@ -183,7 +183,7 @@ def find_axis_brackets(
         or samples < 3
     ):
         raise CriticalPointError("samples must be an integer >= 3")
-    axis /= norm
+    axis = axis / norm
     parameters = np.linspace(start, stop, samples)
     _, gradients = _evaluate(field, base + parameters[:, None] * axis)
     derivatives = gradients @ axis
@@ -221,7 +221,7 @@ def refine_axis_root(
     axis_norm = float(np.linalg.norm(axis))
     if not np.isfinite(axis_norm) or axis_norm <= 0.0:
         raise CriticalPointError("direction must be finite and nonzero")
-    axis /= axis_norm
+    axis = axis / axis_norm
     left, right = map(float, bracket)
     if not np.isfinite(left) or not np.isfinite(right) or right <= left:
         raise CriticalPointError("root bracket must be finite and increasing")
