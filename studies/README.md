@@ -8,6 +8,7 @@ This directory contains computational studies that are too expensive or too spec
 - [`hi_cv3z_reproduce.py`](hi_cv3z_reproduce.py) evaluates the published HI row with an uncontracted dyall-cv3z basis obtained through Basis Set Exchange. The optional `--nr` leg uses `15 c0`.
 - [`task07_pr13.py`](task07_pr13.py) refines critical points, measures the PAIM4-formula displacement, traces the HCl zero-flux surface, and compares population partitions for HCl, HBr, and HI.
 - [`task08_population_validation.py`](task08_population_validation.py) evaluates domain, spacing, quadrature, and partition uncertainties for HCl and HI.
+- [`task09_ring_cage_reference.py`](task09_ring_cage_reference.py) locates every `rho_dirac` and `phi_md` critical point of cyclopropane and P4, and of analytic promolecules, by a gradient sign-change scan and independent Newton refinement, as a reference for ring and cage critical points. It writes JSON and a run log to `--output`, by default `studies/results/task09_ring_cage_reference/`, which is ignored by Git.
 - [`NOTES.md`](NOTES.md) records the retained numerical interpretation and known nonconvergence.
 
 ## Installation
