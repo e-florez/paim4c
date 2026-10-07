@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Callable, NamedTuple
+from typing import Callable, Literal, NamedTuple, get_args
 
 import numpy as np
 from pyscf.data import elements
@@ -25,8 +25,40 @@ FieldGradient = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]
 SupportField = Callable[[np.ndarray], np.ndarray]
 
 
+FailureKind = Literal[
+    "left_bounds",
+    "below_support_floor",
+    "stalled",
+    "max_iterations",
+    "singular_hessian",
+    "invalid_input",
+    "invalid_field",
+]
+FAILURE_KINDS: tuple[FailureKind, ...] = get_args(FailureKind)
+BENIGN_FAILURE_KINDS: tuple[FailureKind, ...] = (
+    "left_bounds",
+    "below_support_floor",
+)
+
+
 class CriticalPointError(ValueError):
-    """A critical point could not be bracketed or refined reliably."""
+    """A critical point could not be bracketed or refined reliably.
+
+    ``kind`` names the failure path, one of ``FAILURE_KINDS``, so callers
+    need not parse the message. Input validation uses the default
+    ``invalid_input``.
+    """
+
+    def __init__(
+        self, message: str, kind: FailureKind = "invalid_input"
+    ) -> None:
+        if kind not in FAILURE_KINDS:
+            raise ValueError(f"unknown critical-point failure kind {kind!r}")
+        super().__init__(message)
+        self.kind: FailureKind = kind
+
+    def __reduce__(self) -> tuple[type[CriticalPointError], tuple[str, str]]:
+        return type(self), (str(self), self.kind)
 
 
 @dataclass(slots=True, frozen=True)
@@ -65,10 +97,13 @@ def _evaluate(
     gradients = np.asarray(gradients, dtype=float)
     if values.shape != (points.shape[0],) or gradients.shape != points.shape:
         raise CriticalPointError(
-            "field must return value shape (n,) and gradient shape (n, 3)"
+            "field must return value shape (n,) and gradient shape (n, 3)",
+            kind="invalid_field",
         )
     if not np.all(np.isfinite(values)) or not np.all(np.isfinite(gradients)):
-        raise CriticalPointError("field returned NaN or infinity")
+        raise CriticalPointError(
+            "field returned NaN or infinity", kind="invalid_field"
+        )
     return values, gradients
 
 
@@ -378,7 +413,8 @@ def _support_value(support: SupportField, point: np.ndarray) -> float:
     values = np.asarray(support(point[None, :]), dtype=float)
     if values.shape != (1,) or not np.isfinite(values[0]):
         raise CriticalPointError(
-            "support must return one finite value per point"
+            "support must return one finite value per point",
+            kind="invalid_field",
         )
     return float(values[0])
 
@@ -458,10 +494,14 @@ def refine_critical_point(
     Raises
     ------
     CriticalPointError
-        If the input is invalid, the Hessian is singular, the trust region
-        stalls, the iteration limit is reached, or a point leaves ``bounds``
-        or falls below ``support_floor``. Messages report the position, the
-        gradient norm, the Newton step and the smallest ``|lambda|``.
+        With ``kind`` set to ``invalid_input`` for an invalid seed or
+        option; ``invalid_field`` when ``field`` or ``support`` returns a
+        wrong shape or a non-finite value; ``singular_hessian``,
+        ``stalled`` or ``max_iterations`` when the Newton search fails; and
+        ``left_bounds`` or ``below_support_floor`` when the seed or an
+        accepted step leaves ``bounds`` or falls below ``support_floor``.
+        Search messages report the position, the gradient norm, the Newton
+        step and the smallest ``|lambda|``.
 
     Notes
     -----
@@ -487,14 +527,19 @@ def refine_critical_point(
     """
     point = np.asarray(seed, dtype=float).copy()
     if point.shape != (3,) or not np.all(np.isfinite(point)):
-        raise CriticalPointError("seed must be one finite Cartesian point")
+        raise CriticalPointError(
+            "seed must be one finite Cartesian point", kind="invalid_input"
+        )
     radius = float(trust_radius)
     if radius <= 0.0 or minimum_radius <= 0.0 or minimum_radius > radius:
-        raise CriticalPointError("invalid trust-region radii")
+        raise CriticalPointError(
+            "invalid trust-region radii", kind="invalid_input"
+        )
     for tolerance in (gradient_tolerance, step_tolerance):
         if not np.isfinite(tolerance) or tolerance <= 0.0:
             raise CriticalPointError(
-                "gradient and step tolerances must be finite and positive"
+                "gradient and step tolerances must be finite and positive",
+                kind="invalid_input",
             )
     if support is not None and not (
         np.isfinite(support_floor)
@@ -504,7 +549,8 @@ def refine_critical_point(
     ):
         raise CriticalPointError(
             "support_floor must be finite and non-negative and support_rtol "
-            "finite and positive"
+            "finite and positive",
+            kind="invalid_input",
         )
     _check_band(eigenvalue_tolerance, hessian_error_factor)
     corners = _bounds_corners(bounds)
@@ -514,7 +560,8 @@ def refine_critical_point(
             np.all(where >= corners[0]) and np.all(where <= corners[1])
         ):
             raise CriticalPointError(
-                f"critical-point search left the bounds at {_location(where)}"
+                f"critical-point search left the bounds at {_location(where)}",
+                kind="left_bounds",
             )
         if support is None:
             return None
@@ -522,7 +569,8 @@ def refine_critical_point(
         if scale < support_floor:
             raise CriticalPointError(
                 f"support {scale:.3e} fell below the floor "
-                f"{support_floor:.1e} at {_location(where)}"
+                f"{support_floor:.1e} at {_location(where)}",
+                kind="below_support_floor",
             )
         return scale
 
@@ -559,13 +607,15 @@ def refine_critical_point(
         )
         if iterations >= max_iterations:
             raise CriticalPointError(
-                f"critical-point search exceeded max_iterations {state}"
+                f"critical-point search exceeded max_iterations {state}",
+                kind="max_iterations",
             )
         try:
             correction = np.linalg.solve(hessian.matrix, -gradient)
         except np.linalg.LinAlgError as exc:
             raise CriticalPointError(
-                f"singular Hessian during Newton search {state}"
+                f"singular Hessian during Newton search {state}",
+                kind="singular_hessian",
             ) from exc
         correction_norm = float(np.linalg.norm(correction))
         if correction_norm > radius:
@@ -585,7 +635,9 @@ def refine_critical_point(
             trial *= 0.5
             trial_radius *= 0.5
         if not accepted:
-            raise CriticalPointError(f"trust-region search stalled {state}")
+            raise CriticalPointError(
+                f"trust-region search stalled {state}", kind="stalled"
+            )
         iterations += 1
         scale = check_location(point)
 
@@ -864,6 +916,26 @@ class CriticalPointCounts(NamedTuple):
 
 
 @dataclass(slots=True, frozen=True)
+class SeedFailure:
+    """A seed whose refinement raised ``CriticalPointError``.
+
+    ``kind`` is the error's ``kind``. The ``BENIGN_FAILURE_KINDS``,
+    ``left_bounds`` and ``below_support_floor``, mean only that the search
+    from this seed found no critical point inside the box or above the
+    support floor. The other kinds are refinement failures.
+    """
+
+    seed: np.ndarray
+    kind: FailureKind
+    message: str
+
+    @property
+    def benign(self) -> bool:
+        """Whether the failure only means no critical point was reached."""
+        return self.kind in BENIGN_FAILURE_KINDS
+
+
+@dataclass(slots=True, frozen=True)
 class CriticalPointTopology:
     """Critical points of one field and their Poincaré–Hopf check.
 
@@ -881,6 +953,12 @@ class CriticalPointTopology:
     a missing bond and a missing ring, cancel. The completeness check is a
     grid sweep, passing ``grid_candidate_seeds`` as ``extra_seeds`` and
     confirming that no point is added.
+
+    A non-empty ``refinement_failures`` is a reason to distrust the counts
+    even when the check is satisfied: a seed that stalled or ran out of
+    iterations may lie next to a critical point that was never refined.
+    Benign failures, a seed that left the box or fell below the support
+    floor, do not carry that warning.
 
     Attributes
     ----------
@@ -902,8 +980,8 @@ class CriticalPointTopology:
     suspect : tuple of tuple of int
         Index pairs of same-classification points closer than the suspect
         radius but farther apart than the merge radius.
-    failed_seeds : tuple of tuple
-        ``(seed, message)`` for every seed whose refinement failed.
+    failed_seeds : tuple of SeedFailure
+        Every seed whose refinement failed, benign or not.
     nuclear_displacements : np.ndarray
         Distance in bohr from each nucleus to the attractor refined from it,
         or NaN if that refinement failed or did not end at an attractor.
@@ -919,9 +997,16 @@ class CriticalPointTopology:
     boundary_inward_fraction: float
     degenerate: tuple[int, ...]
     suspect: tuple[tuple[int, int], ...]
-    failed_seeds: tuple[tuple[np.ndarray, str], ...]
+    failed_seeds: tuple[SeedFailure, ...]
     nuclear_displacements: np.ndarray
     bounds: tuple[np.ndarray, np.ndarray]
+
+    @property
+    def refinement_failures(self) -> tuple[SeedFailure, ...]:
+        """Failed seeds whose kind is not benign."""
+        return tuple(
+            failure for failure in self.failed_seeds if not failure.benign
+        )
 
 
 _TYPE_ORDER = {
@@ -993,7 +1078,8 @@ def critical_point_topology(
     nucleus becomes a new site, and the seeds involving it are refined,
     until no new attractor appears. A cage pass then seeds the midpoints of
     all pairs of refined ring points and the molecular centroid, repeating
-    while new rings appear. Failed seeds are recorded, not raised.
+    while new rings appear. Failed seeds are recorded as ``SeedFailure``,
+    not raised.
 
     Parameters
     ----------
@@ -1081,7 +1167,7 @@ def critical_point_topology(
     options = {**refinement_options, "support": support, "bounds": corners}
 
     records: list[CriticalPoint] = []
-    failures: list[tuple[np.ndarray, str]] = []
+    failures: list[SeedFailure] = []
     tried = np.empty((0, 3))
 
     def untried(candidates: np.ndarray) -> np.ndarray:
@@ -1101,7 +1187,7 @@ def critical_point_topology(
                 field, seed, **{**options, **overrides}
             )
         except CriticalPointError as exc:
-            failures.append((seed.copy(), str(exc)))
+            failures.append(SeedFailure(seed.copy(), exc.kind, str(exc)))
             return None
         for index, prior in enumerate(records):
             if (
@@ -1163,7 +1249,8 @@ def critical_point_topology(
             break
     else:
         raise CriticalPointError(
-            f"critical-point seeding did not settle in {max_rounds} rounds"
+            f"critical-point seeding did not settle in {max_rounds} rounds",
+            kind="max_iterations",
         )
 
     order = sorted(
@@ -1235,12 +1322,16 @@ def _merge_points(points: np.ndarray, radius: float) -> np.ndarray:
 
 
 __all__ = [
+    "BENIGN_FAILURE_KINDS",
+    "FAILURE_KINDS",
     "SEED_KINDS",
     "CriticalPoint",
     "CriticalPointCounts",
     "CriticalPointError",
     "CriticalPointTopology",
+    "FailureKind",
     "HessianEstimate",
+    "SeedFailure",
     "StructuralSeeds",
     "covalent_radii",
     "critical_point_topology",

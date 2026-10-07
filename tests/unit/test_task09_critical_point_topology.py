@@ -274,10 +274,60 @@ def test_failed_seeds_are_recorded_not_raised():
     )
     assert tuple(topology.counts) == (4, 6, 4, 1)
     assert topology.poincare_hopf_satisfied
-    assert len(topology.failed_seeds) == 1
-    seed, message = topology.failed_seeds[0]
-    assert np.array_equal(seed, [0.0, 0.0, 3.5])
-    assert "floor" in message
+    (failure,) = topology.failed_seeds
+    assert isinstance(failure, critical_points.SeedFailure)
+    assert np.array_equal(failure.seed, [0.0, 0.0, 3.5])
+    assert failure.kind == "below_support_floor"
+    assert "floor" in failure.message
+    assert failure.benign
+    assert topology.refinement_failures == ()
+
+
+def _slater_diatomic(points):
+    values = np.zeros(len(points))
+    gradients = np.zeros_like(points)
+    for centre in ([0.0, 0.0, 0.0], [0.0, 0.0, 1.4]):
+        offset = points - np.asarray(centre)
+        distance = np.sqrt(np.sum(offset**2, axis=1) + 1e-2)
+        decay = np.exp(-2.5 * distance)
+        values += decay
+        gradients += (-2.5 * decay / distance)[:, None] * offset
+    return values, gradients
+
+
+def test_seed_leaving_the_box_is_a_benign_failure():
+    # An exponential tail keeps a 0.4 bohr Newton step, so without a floor
+    # this seed walks out of the default box, like the molecular-centroid
+    # seed of H2O.
+    topology = critical_points.critical_point_topology(
+        _slater_diatomic,
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]]),
+        np.ones(2),
+        support=None,
+        extra_seeds=np.array([[0.0, 0.0, 1.9]]),
+    )
+    assert tuple(topology.counts) == (2, 1, 0, 0)
+    assert topology.poincare_hopf_satisfied
+    (failure,) = topology.failed_seeds
+    assert failure.kind == "left_bounds"
+    assert failure.benign
+    assert topology.refinement_failures == ()
+
+
+def test_iteration_limit_failures_are_refinement_failures():
+    topology = _topology(TETRAHEDRON, 10.0, max_iterations=2)
+    failures = topology.refinement_failures
+    assert failures == topology.failed_seeds
+    assert {failure.kind for failure in failures} == {"max_iterations"}
+    assert not any(failure.benign for failure in failures)
+    # The face-centroid seeds need three steps to reach the ring points.
+    faces = critical_points.structural_seeds(TETRAHEDRON, np.ones(4)).triangles
+    failed = np.array([failure.seed for failure in failures])
+    assert np.allclose(
+        failed[np.lexsort(failed.T)], faces[np.lexsort(faces.T)]
+    )
+    assert topology.counts.r == 0
+    assert not topology.poincare_hopf_satisfied
 
 
 def test_support_must_be_explicit():

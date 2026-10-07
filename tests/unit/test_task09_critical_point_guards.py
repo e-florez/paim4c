@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pickle
+
 import numpy as np
 import pytest
 
@@ -250,3 +252,78 @@ def test_invalid_acceptance_options_are_rejected(options):
         critical_points.refine_critical_point(
             _slater_diatomic, np.array([0.0, 0.0, 0.8]), **options
         )
+
+
+def _no_root(points):
+    x, y, z = points.T
+    values = x**3 / 3.0 + 1e-2 * x + y**2 + z**2
+    return values, np.column_stack((x**2 + 1e-2, 2.0 * y, 2.0 * z))
+
+
+def _nan_field(points):
+    return np.full(len(points), np.nan), np.zeros_like(points)
+
+
+def _flat_values(points):
+    return np.zeros((len(points), 1)), np.zeros_like(points)
+
+
+_TAIL = np.array([0.0, 0.0, 1.9])
+
+
+@pytest.mark.parametrize(
+    ("field", "seed", "options", "kind"),
+    [
+        (_slater_diatomic, _TAIL, {"bounds": _BOX}, "left_bounds"),
+        (
+            _slater_diatomic,
+            _TAIL,
+            {"support": _slater_density},
+            "below_support_floor",
+        ),
+        (_slater_diatomic, _TAIL, {}, "max_iterations"),
+        (_no_root, np.array([0.5, 0.1, -0.1]), {}, "stalled"),
+        (_quadratic((1.0, 1.0, 0.0)), np.zeros(3), {}, "singular_hessian"),
+        (_bond, np.zeros(3), {"step_tolerance": 0.0}, "invalid_input"),
+        (_bond, np.zeros(2), {}, "invalid_input"),
+        (
+            _bond,
+            np.zeros(3),
+            {"bounds": (np.ones(3), np.zeros(3))},
+            "invalid_input",
+        ),
+        (_nan_field, np.zeros(3), {}, "invalid_field"),
+        (_flat_values, np.zeros(3), {}, "invalid_field"),
+        (
+            _bond,
+            np.zeros(3),
+            {"support": lambda points: np.ones((len(points), 2))},
+            "invalid_field",
+        ),
+    ],
+)
+def test_each_refinement_failure_path_has_a_kind(field, seed, options, kind):
+    with pytest.raises(critical_points.CriticalPointError) as failure:
+        critical_points.refine_critical_point(field, seed, **options)
+    assert failure.value.kind == kind
+
+
+def test_failure_kind_keeps_the_exception_contract():
+    try:
+        critical_points.refine_critical_point(
+            _slater_diatomic, _TAIL, bounds=_BOX
+        )
+    except critical_points.CriticalPointError as exc:
+        caught = exc
+    assert isinstance(caught, ValueError)
+    assert caught.kind == "left_bounds"
+    restored = pickle.loads(pickle.dumps(caught))
+    assert (restored.kind, str(restored)) == (caught.kind, str(caught))
+    assert critical_points.CriticalPointError("bad input").kind == (
+        "invalid_input"
+    )
+    with pytest.raises(ValueError, match="unknown critical-point failure"):
+        critical_points.CriticalPointError("x", kind="vacuum")
+    assert set(critical_points.BENIGN_FAILURE_KINDS) < set(
+        critical_points.FAILURE_KINDS
+    )
