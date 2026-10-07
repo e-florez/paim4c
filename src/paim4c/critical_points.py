@@ -18,6 +18,7 @@ from paim4c.grid import CubeGrid
 
 
 FieldGradient = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]
+SupportField = Callable[[np.ndarray], np.ndarray]
 
 
 class CriticalPointError(ValueError):
@@ -73,7 +74,13 @@ def numerical_hessian(
     *,
     step: float = 2e-4,
 ) -> HessianEstimate:
-    """Differentiate analytic gradients at ``h`` and ``h/2`` and extrapolate."""
+    """Differentiate analytic gradients at ``h`` and ``h/2`` and extrapolate.
+
+    ``max_error`` is the largest entry of ``|extrapolated - fine|``. It
+    estimates the error of the fine-step Hessian; it is not a bound on the
+    error of the extrapolated matrix, which exceeds it when gradient noise
+    dominates the truncation error.
+    """
     center = np.asarray(point, dtype=float)
     if center.shape != (3,) or not np.all(np.isfinite(center)):
         raise CriticalPointError("point must be one finite Cartesian position")
@@ -100,11 +107,29 @@ def numerical_hessian(
     )
 
 
+def _check_band(tolerance: float, error_factor: float) -> None:
+    if not np.isfinite(tolerance) or tolerance < 0.0:
+        raise CriticalPointError(
+            "eigenvalue tolerance must be finite and non-negative"
+        )
+    if not np.isfinite(error_factor) or error_factor < 0.0:
+        raise CriticalPointError(
+            "Hessian error factor must be finite and non-negative"
+        )
+
+
 def _classification(
-    eigenvalues: np.ndarray, tolerance: float
+    eigenvalues: np.ndarray,
+    tolerance: float,
+    error: float,
+    error_factor: float,
 ) -> tuple[int, int, str]:
+    """Count Hessian signs that the numerical error cannot flip.
+
+    See the Notes of ``refine_critical_point`` for the error band.
+    """
     scale = max(1.0, float(np.max(np.abs(eigenvalues))))
-    threshold = tolerance * scale
+    threshold = max(tolerance * scale, error_factor * error)
     signs = np.sign(eigenvalues[np.abs(eigenvalues) > threshold]).astype(int)
     rank = int(signs.size)
     signature = int(signs.sum())
@@ -121,6 +146,14 @@ def _classification(
     )
 
 
+def _newton_step_norm(hessian: np.ndarray, gradient: np.ndarray) -> float:
+    """Return ``|H^-1 g|``; infinite if ``H`` has an exactly zero eigenvalue."""
+    eigenvalues, vectors = np.linalg.eigh(hessian)
+    if np.any(eigenvalues == 0.0):
+        return float(np.inf)
+    return float(np.linalg.norm((vectors.T @ gradient) / eigenvalues))
+
+
 def _record(
     field: FieldGradient,
     coordinates: np.ndarray,
@@ -128,19 +161,22 @@ def _record(
     position_uncertainty: float,
     hessian_step: float,
     eigenvalue_tolerance: float,
+    hessian_error_factor: float,
     method: str,
     iterations: int,
+    hessian: HessianEstimate | None = None,
 ) -> CriticalPoint:
     values, gradients = _evaluate(field, coordinates[None, :])
-    hessian = numerical_hessian(field, coordinates, step=hessian_step)
+    if hessian is None:
+        hessian = numerical_hessian(field, coordinates, step=hessian_step)
     rank, signature, classification = _classification(
-        hessian.eigenvalues, eigenvalue_tolerance
+        hessian.eigenvalues,
+        eigenvalue_tolerance,
+        hessian.max_error,
+        hessian_error_factor,
     )
     gradient_norm = float(np.linalg.norm(gradients[0]))
-    min_curvature = float(np.min(np.abs(hessian.eigenvalues)))
-    residual_position = (
-        gradient_norm / min_curvature if min_curvature > 0.0 else np.inf
-    )
+    residual_position = _newton_step_norm(hessian.matrix, gradients[0])
     uncertainty = max(float(position_uncertainty), residual_position)
     return CriticalPoint(
         coordinates=coordinates.copy(),
@@ -183,7 +219,7 @@ def find_axis_brackets(
         or samples < 3
     ):
         raise CriticalPointError("samples must be an integer >= 3")
-    axis /= norm
+    axis = axis / norm
     parameters = np.linspace(start, stop, samples)
     _, gradients = _evaluate(field, base + parameters[:, None] * axis)
     derivatives = gradients @ axis
@@ -212,8 +248,13 @@ def refine_axis_root(
     max_iterations: int = 100,
     hessian_step: float = 2e-4,
     eigenvalue_tolerance: float = 1e-10,
+    hessian_error_factor: float = 10.0,
 ) -> CriticalPoint:
-    """Bisect a bracketed analytic directional derivative and report a CP."""
+    """Bisect a bracketed analytic directional derivative and report a CP.
+
+    Hessian signs are counted only outside the error band described for
+    ``refine_critical_point``.
+    """
     base = np.asarray(origin, dtype=float)
     axis = np.asarray(direction, dtype=float)
     if base.shape != (3,) or axis.shape != (3,):
@@ -221,12 +262,13 @@ def refine_axis_root(
     axis_norm = float(np.linalg.norm(axis))
     if not np.isfinite(axis_norm) or axis_norm <= 0.0:
         raise CriticalPointError("direction must be finite and nonzero")
-    axis /= axis_norm
+    axis = axis / axis_norm
     left, right = map(float, bracket)
     if not np.isfinite(left) or not np.isfinite(right) or right <= left:
         raise CriticalPointError("root bracket must be finite and increasing")
     if coordinate_tolerance <= 0.0 or gradient_tolerance <= 0.0:
         raise CriticalPointError("root tolerances must be positive")
+    _check_band(eigenvalue_tolerance, hessian_error_factor)
 
     def derivative(parameter: float) -> float:
         _, gradients = _evaluate(field, (base + parameter * axis)[None, :])
@@ -267,6 +309,7 @@ def refine_axis_root(
         position_uncertainty=0.5 * (right - left),
         hessian_step=hessian_step,
         eigenvalue_tolerance=eigenvalue_tolerance,
+        hessian_error_factor=hessian_error_factor,
         method="bracketed_axis_bisection",
         iterations=iterations,
     )
@@ -308,49 +351,221 @@ def grid_candidate_seeds(
     return _merge_points(np.asarray(seeds), radius)
 
 
+def _bounds_corners(
+    bounds: tuple[np.ndarray, np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    if bounds is None:
+        return None
+    lower, upper = (np.asarray(corner, dtype=float) for corner in bounds)
+    if (
+        lower.shape != (3,)
+        or upper.shape != (3,)
+        or not np.all(np.isfinite(lower))
+        or not np.all(np.isfinite(upper))
+        or not np.all(lower < upper)
+    ):
+        raise CriticalPointError(
+            "bounds must be finite (lower, upper) corners with lower < upper"
+        )
+    return lower, upper
+
+
+def _support_value(support: SupportField, point: np.ndarray) -> float:
+    values = np.asarray(support(point[None, :]), dtype=float)
+    if values.shape != (1,) or not np.isfinite(values[0]):
+        raise CriticalPointError(
+            "support must return one finite value per point"
+        )
+    return float(values[0])
+
+
+def _location(point: np.ndarray) -> str:
+    return "(" + ", ".join(f"{value:.6f}" for value in point) + ")"
+
+
 def refine_critical_point(
     field: FieldGradient,
     seed: np.ndarray,
     *,
     gradient_tolerance: float = 1e-9,
+    step_tolerance: float = 1e-6,
+    support: SupportField | None = None,
+    support_floor: float = 1e-6,
+    support_rtol: float = 1e-6,
+    bounds: tuple[np.ndarray, np.ndarray] | None = None,
     trust_radius: float = 0.25,
     minimum_radius: float = 1e-8,
     max_iterations: int = 50,
     hessian_step: float = 2e-4,
     eigenvalue_tolerance: float = 1e-10,
+    hessian_error_factor: float = 10.0,
 ) -> CriticalPoint:
-    """Trust-region Newton refinement from a general three-dimensional seed."""
+    """Trust-region Newton refinement from a general three-dimensional seed.
+
+    Parameters
+    ----------
+    field : FieldGradient
+        Callable returning values ``(n,)`` and analytic gradients ``(n, 3)``.
+    seed : np.ndarray
+        Starting Cartesian position in bohr, shape ``(3,)``.
+    gradient_tolerance : float
+        Largest accepted gradient norm.
+    step_tolerance : float
+        Largest accepted remaining Newton step ``|H^-1 g|`` in bohr.
+    support : SupportField or None
+        Optional non-negative scale field ``support(points) -> values``, for
+        example ``rho_dirac`` when refining ``phi_md``. ``None`` applies no
+        floor; this is the only choice for an indefinite field without a
+        separate scale.
+    support_floor : float
+        Smallest support value allowed at the seed and after every accepted
+        step. Used only when ``support`` is given.
+    support_rtol : float
+        Largest accepted ``|g| / support`` in inverse bohr. Used only when
+        ``support`` is given.
+    bounds : tuple of np.ndarray or None
+        Optional ``(lower, upper)`` box corners in bohr. The seed and every
+        accepted step must lie inside.
+    trust_radius : float
+        Largest Newton step in bohr.
+    minimum_radius : float
+        Smallest trial step in bohr before the search counts as stalled, and
+        the lower limit of the reported position uncertainty.
+    max_iterations : int
+        Largest number of accepted Newton steps.
+    hessian_step : float
+        Coarse finite-difference step of ``numerical_hessian``.
+    eigenvalue_tolerance : float
+        Relative eigenvalue threshold, multiplied by ``max(1, max |lambda|)``.
+    hessian_error_factor : float
+        Multiple ``k`` of the Hessian ``max_error`` below which an eigenvalue
+        has no resolved sign.
+
+    Returns
+    -------
+    CriticalPoint
+        The refined point with its Hessian, uncertainty and classification.
+        ``uncertainty`` is the largest of the last accepted step, the
+        remaining Newton step ``|H^-1 g|`` and the lower limit
+        ``minimum_radius``. An exact seed therefore reports
+        ``max(|H^-1 g|, minimum_radius)``; the uncertainty is infinite only
+        when the Hessian is singular.
+
+    Raises
+    ------
+    CriticalPointError
+        If the input is invalid, the Hessian is singular, the trust region
+        stalls, the iteration limit is reached, or a point leaves ``bounds``
+        or falls below ``support_floor``. Messages report the position, the
+        gradient norm, the Newton step and the smallest ``|lambda|``.
+
+    Notes
+    -----
+    A point is accepted only when ``|g| <= gradient_tolerance`` and
+    ``|H^-1 g| <= step_tolerance``, and, with ``support``, when
+    ``|g| / support <= support_rtol``. The Newton-step criterion rejects
+    exponential tails without a floor: for ``f ~ exp(-a r)`` the remaining
+    step is ``|H^-1 g| = 1/a`` at any distance, although ``|g|`` itself falls
+    below any absolute tolerance. A molecular density decays with
+    ``a = 2 sqrt(2 I)`` for ionization energy ``I``, so ``1/a`` is about 0.4
+    to 1 bohr, five orders above the default ``step_tolerance``.
+    At a nondegenerate critical point ``|H^-1 g|`` estimates the remaining
+    position error.
+
+    An eigenvalue counts toward rank and signature only when
+    ``|lambda| > max(eigenvalue_tolerance * scale, k * max_error)``. Weyl's
+    inequality bounds the eigenvalue shift of a 3x3 symmetric error matrix
+    by three times its largest entry, and ``max_error`` is an estimate rather
+    than a bound: with noise-dominated gradients the extrapolated entries
+    carry about 3.6 times the noise of ``extrapolated - fine``. The default
+    ``k = 10`` is the Weyl factor 3 times a safety factor of about 3. A point
+    with an unresolved eigenvalue is classified ``degenerate``.
+    """
     point = np.asarray(seed, dtype=float).copy()
     if point.shape != (3,) or not np.all(np.isfinite(point)):
         raise CriticalPointError("seed must be one finite Cartesian point")
     radius = float(trust_radius)
     if radius <= 0.0 or minimum_radius <= 0.0 or minimum_radius > radius:
         raise CriticalPointError("invalid trust-region radii")
-    last_correction = np.inf
-    for iteration in range(1, max_iterations + 1):
+    for tolerance in (gradient_tolerance, step_tolerance):
+        if not np.isfinite(tolerance) or tolerance <= 0.0:
+            raise CriticalPointError(
+                "gradient and step tolerances must be finite and positive"
+            )
+    if support is not None and not (
+        np.isfinite(support_floor)
+        and support_floor >= 0.0
+        and np.isfinite(support_rtol)
+        and support_rtol > 0.0
+    ):
+        raise CriticalPointError(
+            "support_floor must be finite and non-negative and support_rtol "
+            "finite and positive"
+        )
+    _check_band(eigenvalue_tolerance, hessian_error_factor)
+    corners = _bounds_corners(bounds)
+
+    def check_location(where: np.ndarray) -> float | None:
+        if corners is not None and not (
+            np.all(where >= corners[0]) and np.all(where <= corners[1])
+        ):
+            raise CriticalPointError(
+                f"critical-point search left the bounds at {_location(where)}"
+            )
+        if support is None:
+            return None
+        scale = _support_value(support, where)
+        if scale < support_floor:
+            raise CriticalPointError(
+                f"support {scale:.3e} fell below the floor "
+                f"{support_floor:.1e} at {_location(where)}"
+            )
+        return scale
+
+    scale = check_location(point)
+    last_correction = 0.0
+    iterations = 0
+    while True:
         _, gradients = _evaluate(field, point[None, :])
-        norm = float(np.linalg.norm(gradients[0]))
-        if norm <= gradient_tolerance:
+        gradient = gradients[0]
+        norm = float(np.linalg.norm(gradient))
+        hessian = numerical_hessian(field, point, step=hessian_step)
+        newton_norm = _newton_step_norm(hessian.matrix, gradient)
+        converged = (
+            norm <= gradient_tolerance and newton_norm <= step_tolerance
+        )
+        if scale is not None:
+            converged = converged and norm <= support_rtol * scale
+        if converged:
             return _record(
                 field,
                 point,
                 position_uncertainty=max(last_correction, minimum_radius),
                 hessian_step=hessian_step,
                 eigenvalue_tolerance=eigenvalue_tolerance,
+                hessian_error_factor=hessian_error_factor,
                 method="trust_region_newton",
-                iterations=iteration - 1,
+                iterations=iterations,
+                hessian=hessian,
             )
-        hessian = numerical_hessian(field, point, step=hessian_step)
+        state = (
+            f"at {_location(point)} with |g|={norm:.3e}, "
+            f"|H^-1 g|={newton_norm:.3e}, "
+            f"min |lambda|={np.min(np.abs(hessian.eigenvalues)):.3e}"
+        )
+        if iterations >= max_iterations:
+            raise CriticalPointError(
+                f"critical-point search exceeded max_iterations {state}"
+            )
         try:
-            correction = np.linalg.solve(hessian.matrix, -gradients[0])
+            correction = np.linalg.solve(hessian.matrix, -gradient)
         except np.linalg.LinAlgError as exc:
             raise CriticalPointError(
-                "singular Hessian during Newton search"
+                f"singular Hessian during Newton search {state}"
             ) from exc
         correction_norm = float(np.linalg.norm(correction))
         if correction_norm > radius:
             correction *= radius / correction_norm
-            correction_norm = radius
         accepted = False
         trial = correction.copy()
         trial_radius = radius
@@ -366,8 +581,9 @@ def refine_critical_point(
             trial *= 0.5
             trial_radius *= 0.5
         if not accepted:
-            raise CriticalPointError("trust-region search stalled")
-    raise CriticalPointError("critical-point search exceeded max_iterations")
+            raise CriticalPointError(f"trust-region search stalled {state}")
+        iterations += 1
+        scale = check_location(point)
 
 
 def search_critical_points(
@@ -377,7 +593,13 @@ def search_critical_points(
     merge_radius: float = 1e-6,
     **refinement_options,
 ) -> tuple[CriticalPoint, ...]:
-    """Refine and position-deduplicate an explicit set of 3D seeds."""
+    """Refine and position-deduplicate an explicit set of 3D seeds.
+
+    The search is strict: the first seed whose refinement fails raises its
+    ``CriticalPointError`` and no partial result is returned. Callers that
+    need a record of failed seeds must refine the seeds one at a time.
+    ``refinement_options`` are passed to ``refine_critical_point``.
+    """
     candidates = np.asarray(seeds, dtype=float)
     if candidates.ndim != 2 or candidates.shape[1] != 3:
         raise CriticalPointError("seeds must have shape (n, 3)")
