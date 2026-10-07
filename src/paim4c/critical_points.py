@@ -73,7 +73,13 @@ def numerical_hessian(
     *,
     step: float = 2e-4,
 ) -> HessianEstimate:
-    """Differentiate analytic gradients at ``h`` and ``h/2`` and extrapolate."""
+    """Differentiate analytic gradients at ``h`` and ``h/2`` and extrapolate.
+
+    ``max_error`` is the largest entry of ``|extrapolated - fine|``. It
+    estimates the error of the fine-step Hessian; it is not a bound on the
+    error of the extrapolated matrix, which exceeds it when gradient noise
+    dominates the truncation error.
+    """
     center = np.asarray(point, dtype=float)
     if center.shape != (3,) or not np.all(np.isfinite(center)):
         raise CriticalPointError("point must be one finite Cartesian position")
@@ -100,11 +106,29 @@ def numerical_hessian(
     )
 
 
+def _check_band(tolerance: float, error_factor: float) -> None:
+    if not np.isfinite(tolerance) or tolerance < 0.0:
+        raise CriticalPointError(
+            "eigenvalue tolerance must be finite and non-negative"
+        )
+    if not np.isfinite(error_factor) or error_factor < 0.0:
+        raise CriticalPointError(
+            "Hessian error factor must be finite and non-negative"
+        )
+
+
 def _classification(
-    eigenvalues: np.ndarray, tolerance: float
+    eigenvalues: np.ndarray,
+    tolerance: float,
+    error: float,
+    error_factor: float,
 ) -> tuple[int, int, str]:
+    """Count Hessian signs that the numerical error cannot flip.
+
+    See the Notes of ``refine_critical_point`` for the error band.
+    """
     scale = max(1.0, float(np.max(np.abs(eigenvalues))))
-    threshold = tolerance * scale
+    threshold = max(tolerance * scale, error_factor * error)
     signs = np.sign(eigenvalues[np.abs(eigenvalues) > threshold]).astype(int)
     rank = int(signs.size)
     signature = int(signs.sum())
@@ -128,13 +152,17 @@ def _record(
     position_uncertainty: float,
     hessian_step: float,
     eigenvalue_tolerance: float,
+    hessian_error_factor: float,
     method: str,
     iterations: int,
 ) -> CriticalPoint:
     values, gradients = _evaluate(field, coordinates[None, :])
     hessian = numerical_hessian(field, coordinates, step=hessian_step)
     rank, signature, classification = _classification(
-        hessian.eigenvalues, eigenvalue_tolerance
+        hessian.eigenvalues,
+        eigenvalue_tolerance,
+        hessian.max_error,
+        hessian_error_factor,
     )
     gradient_norm = float(np.linalg.norm(gradients[0]))
     min_curvature = float(np.min(np.abs(hessian.eigenvalues)))
@@ -212,8 +240,13 @@ def refine_axis_root(
     max_iterations: int = 100,
     hessian_step: float = 2e-4,
     eigenvalue_tolerance: float = 1e-10,
+    hessian_error_factor: float = 10.0,
 ) -> CriticalPoint:
-    """Bisect a bracketed analytic directional derivative and report a CP."""
+    """Bisect a bracketed analytic directional derivative and report a CP.
+
+    Hessian signs are counted only outside the error band described for
+    ``refine_critical_point``.
+    """
     base = np.asarray(origin, dtype=float)
     axis = np.asarray(direction, dtype=float)
     if base.shape != (3,) or axis.shape != (3,):
@@ -227,6 +260,7 @@ def refine_axis_root(
         raise CriticalPointError("root bracket must be finite and increasing")
     if coordinate_tolerance <= 0.0 or gradient_tolerance <= 0.0:
         raise CriticalPointError("root tolerances must be positive")
+    _check_band(eigenvalue_tolerance, hessian_error_factor)
 
     def derivative(parameter: float) -> float:
         _, gradients = _evaluate(field, (base + parameter * axis)[None, :])
@@ -267,6 +301,7 @@ def refine_axis_root(
         position_uncertainty=0.5 * (right - left),
         hessian_step=hessian_step,
         eigenvalue_tolerance=eigenvalue_tolerance,
+        hessian_error_factor=hessian_error_factor,
         method="bracketed_axis_bisection",
         iterations=iterations,
     )
@@ -318,14 +353,60 @@ def refine_critical_point(
     max_iterations: int = 50,
     hessian_step: float = 2e-4,
     eigenvalue_tolerance: float = 1e-10,
+    hessian_error_factor: float = 10.0,
 ) -> CriticalPoint:
-    """Trust-region Newton refinement from a general three-dimensional seed."""
+    """Trust-region Newton refinement from a general three-dimensional seed.
+
+    Parameters
+    ----------
+    field : FieldGradient
+        Callable returning values ``(n,)`` and analytic gradients ``(n, 3)``.
+    seed : np.ndarray
+        Starting Cartesian position in bohr, shape ``(3,)``.
+    gradient_tolerance : float
+        Largest accepted gradient norm.
+    trust_radius : float
+        Largest Newton step in bohr.
+    minimum_radius : float
+        Smallest trial step in bohr before the search counts as stalled.
+    max_iterations : int
+        Largest number of accepted Newton steps.
+    hessian_step : float
+        Coarse finite-difference step of ``numerical_hessian``.
+    eigenvalue_tolerance : float
+        Relative eigenvalue threshold, multiplied by ``max(1, max |lambda|)``.
+    hessian_error_factor : float
+        Multiple ``k`` of the Hessian ``max_error`` below which an eigenvalue
+        has no resolved sign.
+
+    Returns
+    -------
+    CriticalPoint
+        The refined point with its Hessian, uncertainty and classification.
+
+    Raises
+    ------
+    CriticalPointError
+        If the input is invalid or the search fails.
+
+    Notes
+    -----
+    An eigenvalue counts toward rank and signature only when
+    ``|lambda| > max(eigenvalue_tolerance * scale, k * max_error)``. Weyl's
+    inequality bounds the eigenvalue shift of a 3x3 symmetric error matrix
+    by three times its largest entry, and ``max_error`` is an estimate rather
+    than a bound: with noise-dominated gradients the extrapolated entries
+    carry about 3.6 times the noise of ``extrapolated - fine``. The default
+    ``k = 10`` is the Weyl factor 3 times a safety factor of about 3. A point
+    with an unresolved eigenvalue is classified ``degenerate``.
+    """
     point = np.asarray(seed, dtype=float).copy()
     if point.shape != (3,) or not np.all(np.isfinite(point)):
         raise CriticalPointError("seed must be one finite Cartesian point")
     radius = float(trust_radius)
     if radius <= 0.0 or minimum_radius <= 0.0 or minimum_radius > radius:
         raise CriticalPointError("invalid trust-region radii")
+    _check_band(eigenvalue_tolerance, hessian_error_factor)
     last_correction = np.inf
     for iteration in range(1, max_iterations + 1):
         _, gradients = _evaluate(field, point[None, :])
@@ -337,6 +418,7 @@ def refine_critical_point(
                 position_uncertainty=max(last_correction, minimum_radius),
                 hessian_step=hessian_step,
                 eigenvalue_tolerance=eigenvalue_tolerance,
+                hessian_error_factor=hessian_error_factor,
                 method="trust_region_newton",
                 iterations=iteration - 1,
             )
