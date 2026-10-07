@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, NamedTuple
 
 import numpy as np
 from pyscf.data import elements
@@ -850,6 +850,378 @@ def molecular_structural_seeds(mol, *, scale: float = 1.3) -> StructuralSeeds:
     )
 
 
+class CriticalPointCounts(NamedTuple):
+    """Nondegenerate critical points by type, in Bader's ``n, b, r, c``.
+
+    ``n`` counts attractors (3,-3), ``b`` bond (3,-1), ``r`` ring (3,+1) and
+    ``c`` cage (3,+3) critical points.
+    """
+
+    n: int
+    b: int
+    r: int
+    c: int
+
+
+@dataclass(slots=True, frozen=True)
+class CriticalPointTopology:
+    """Critical points of one field and their Poincaré–Hopf check.
+
+    ``poincare_hopf`` is ``n - b + r - c`` over the nondegenerate points in
+    ``bounds``. Its target comes from the boundary of the box: the index of a
+    critical point is ``sign det H``, and if the gradient points inward at
+    every sampled boundary point the indices of ``-grad f`` sum to the Euler
+    characteristic 1, so ``n - b + r - c = 1``. If it points outward
+    everywhere, as for a field approaching zero from below, the target is
+    -1. A mixed boundary gives no target (``None``).
+
+    ``poincare_hopf_satisfied`` requires a target, no degenerate point, and
+    ``poincare_hopf == poincare_hopf_target``. Agreement is necessary but
+    not sufficient for completeness: a missing ring and a missing cage, or
+    a missing bond and a missing ring, cancel. The completeness check is a
+    grid sweep, passing ``grid_candidate_seeds`` as ``extra_seeds`` and
+    confirming that no point is added.
+
+    Attributes
+    ----------
+    points : tuple of CriticalPoint
+        Unique refined points, attractors, bonds, rings, cages and then
+        degenerate points, each group sorted by coordinates.
+    counts : CriticalPointCounts
+        Nondegenerate points by type.
+    poincare_hopf : int
+        ``n - b + r - c``.
+    poincare_hopf_target : int or None
+        1, -1, or ``None`` for a mixed boundary.
+    poincare_hopf_satisfied : bool
+        Whether the check holds as defined above.
+    boundary_inward_fraction : float
+        Fraction of boundary samples where the gradient points inward.
+    degenerate : tuple of int
+        Indices into ``points`` of points with an unresolved eigenvalue.
+    suspect : tuple of tuple of int
+        Index pairs of same-classification points closer than the suspect
+        radius but farther apart than the merge radius.
+    failed_seeds : tuple of tuple
+        ``(seed, message)`` for every seed whose refinement failed.
+    nuclear_displacements : np.ndarray
+        Distance in bohr from each nucleus to the attractor refined from it,
+        or NaN if that refinement failed or did not end at an attractor.
+    bounds : tuple of np.ndarray
+        The ``(lower, upper)`` box used for refinement and the boundary.
+    """
+
+    points: tuple[CriticalPoint, ...]
+    counts: CriticalPointCounts
+    poincare_hopf: int
+    poincare_hopf_target: int | None
+    poincare_hopf_satisfied: bool
+    boundary_inward_fraction: float
+    degenerate: tuple[int, ...]
+    suspect: tuple[tuple[int, int], ...]
+    failed_seeds: tuple[tuple[np.ndarray, str], ...]
+    nuclear_displacements: np.ndarray
+    bounds: tuple[np.ndarray, np.ndarray]
+
+
+_TYPE_ORDER = {
+    "attractor_(3,-3)": 0,
+    "bond_(3,-1)": 1,
+    "ring_(3,+1)": 2,
+    "cage_(3,+3)": 3,
+}
+
+
+def _boundary_flux(
+    field: FieldGradient,
+    corners: tuple[np.ndarray, np.ndarray],
+    samples: int,
+) -> tuple[float, int | None]:
+    lower, upper = corners
+    fractions = (np.arange(samples) + 0.5) / samples
+    first, second = (
+        grid.ravel() for grid in np.meshgrid(fractions, fractions)
+    )
+    points: list[np.ndarray] = []
+    normals: list[np.ndarray] = []
+    for axis in range(3):
+        others = [other for other in range(3) if other != axis]
+        for face, sign in ((lower, -1.0), (upper, 1.0)):
+            sample = np.empty((first.size, 3))
+            sample[:, axis] = face[axis]
+            for fraction, other in zip((first, second), others):
+                sample[:, other] = lower[other] + fraction * (
+                    upper[other] - lower[other]
+                )
+            normal = np.zeros_like(sample)
+            normal[:, axis] = sign
+            points.append(sample)
+            normals.append(normal)
+    _, gradients = _evaluate(field, np.vstack(points))
+    flux = np.sum(gradients * np.vstack(normals), axis=1)
+    inward = float(np.mean(flux < 0.0))
+    if inward == 1.0:
+        return inward, 1
+    if np.all(flux > 0.0):
+        return inward, -1
+    return inward, None
+
+
+def critical_point_topology(
+    field: FieldGradient,
+    atom_coords: np.ndarray,
+    radii: np.ndarray,
+    *,
+    support: SupportField | None,
+    bounds: tuple[np.ndarray, np.ndarray] | None = None,
+    extra_seeds: np.ndarray | None = None,
+    scale: float = 1.3,
+    seed_kinds: Iterable[str] = SEED_KINDS,
+    nuclear_trust_radius: float = 0.05,
+    merge_radius: float = 1e-4,
+    suspect_radius: float = 0.05,
+    boundary_padding: float = 4.0,
+    boundary_samples: int = 16,
+    max_rounds: int = 10,
+    **refinement_options,
+) -> CriticalPointTopology:
+    """Refine structural seeds of one field and check Poincaré–Hopf.
+
+    Nuclei are refined with ``trust_radius=nuclear_trust_radius`` and never
+    snapped to the nuclear position. The other structural seeds and
+    ``extra_seeds`` are refined next. Every attractor not reached from a
+    nucleus becomes a new site, and the seeds involving it are refined,
+    until no new attractor appears. A cage pass then seeds the midpoints of
+    all pairs of refined ring points and the molecular centroid, repeating
+    while new rings appear. Failed seeds are recorded, not raised.
+
+    Parameters
+    ----------
+    field : FieldGradient
+        Callable returning values ``(n,)`` and analytic gradients ``(n, 3)``.
+        ``rho_dirac`` and ``phi_md`` are refined by separate calls.
+    atom_coords : np.ndarray
+        Atomic positions in bohr, shape ``(n, 3)``.
+    radii : np.ndarray
+        Atomic radii in bohr for the cutoff graph, shape ``(n,)``.
+    support : SupportField or None
+        Required. Scale field for the floor and the relative gradient test
+        of ``refine_critical_point``, or ``None`` for no floor.
+    bounds : tuple of np.ndarray or None
+        ``(lower, upper)`` box; defaults to the atom box padded by
+        ``boundary_padding``.
+    extra_seeds : np.ndarray or None
+        Additional seeds, shape ``(m, 3)``, such as ``grid_candidate_seeds``.
+    scale : float
+        Cutoff-graph scale of ``structural_seeds``.
+    seed_kinds : iterable of str
+        Structural seed kinds to use, a subset of ``SEED_KINDS``.
+    nuclear_trust_radius : float
+        Trust radius in bohr for refinement from the nuclei.
+    merge_radius : float
+        Points of the same classification closer than this are one point.
+        At most 1e-4 bohr.
+    suspect_radius : float
+        Same-classification pairs closer than this are flagged ``suspect``.
+    boundary_padding : float
+        Padding in bohr of the default box.
+    boundary_samples : int
+        Samples per edge of each box face for the boundary target.
+    max_rounds : int
+        Largest number of seeding rounds.
+    **refinement_options
+        Further options of ``refine_critical_point``.
+
+    Returns
+    -------
+    CriticalPointTopology
+        The points and the Poincaré–Hopf report.
+
+    Raises
+    ------
+    CriticalPointError
+        If an input is invalid or seeding does not settle in ``max_rounds``.
+    """
+    coordinates = np.asarray(atom_coords, dtype=float)
+    seeds = structural_seeds(coordinates, radii, scale=scale)
+    sizes = np.asarray(radii, dtype=float)
+    kinds = tuple(seed_kinds)
+    unknown = set(kinds) - set(SEED_KINDS)
+    if unknown:
+        raise CriticalPointError(f"unknown seed kinds {sorted(unknown)}")
+    if not np.isfinite(merge_radius) or not 0.0 < merge_radius <= 1e-4:
+        raise CriticalPointError("merge_radius must be in (0, 1e-4] bohr")
+    if not np.isfinite(suspect_radius) or suspect_radius <= merge_radius:
+        raise CriticalPointError("suspect_radius must exceed merge_radius")
+    if not np.isfinite(nuclear_trust_radius) or nuclear_trust_radius <= 0.0:
+        raise CriticalPointError("nuclear_trust_radius must be positive")
+    if not np.isfinite(boundary_padding) or boundary_padding <= 0.0:
+        raise CriticalPointError("boundary_padding must be positive")
+    if (
+        isinstance(boundary_samples, bool)
+        or not isinstance(boundary_samples, int)
+        or boundary_samples < 1
+    ):
+        raise CriticalPointError("boundary_samples must be a positive integer")
+    if (
+        isinstance(max_rounds, bool)
+        or not isinstance(max_rounds, int)
+        or max_rounds < 1
+    ):
+        raise CriticalPointError("max_rounds must be a positive integer")
+    extra = np.empty((0, 3))
+    if extra_seeds is not None:
+        extra = np.asarray(extra_seeds, dtype=float)
+        if extra.ndim != 2 or extra.shape[1] != 3:
+            raise CriticalPointError("extra_seeds must have shape (m, 3)")
+    corners = _bounds_corners(bounds) or (
+        coordinates.min(axis=0) - boundary_padding,
+        coordinates.max(axis=0) + boundary_padding,
+    )
+    options = {**refinement_options, "support": support, "bounds": corners}
+
+    records: list[CriticalPoint] = []
+    failures: list[tuple[np.ndarray, str]] = []
+    tried = np.empty((0, 3))
+
+    def untried(candidates: np.ndarray) -> np.ndarray:
+        nonlocal tried
+        fresh: list[np.ndarray] = []
+        for candidate in candidates:
+            known = np.vstack([tried, *fresh]) if fresh else tried
+            if not np.any(np.linalg.norm(known - candidate, axis=1) <= 1e-10):
+                fresh.append(candidate)
+        result = np.asarray(fresh, dtype=float).reshape(-1, 3)
+        tried = np.vstack((tried, result))
+        return result
+
+    def refine(seed: np.ndarray, **overrides) -> int | None:
+        try:
+            record = refine_critical_point(
+                field, seed, **{**options, **overrides}
+            )
+        except CriticalPointError as exc:
+            failures.append((seed.copy(), str(exc)))
+            return None
+        for index, prior in enumerate(records):
+            if (
+                prior.classification == record.classification
+                and np.linalg.norm(prior.coordinates - record.coordinates)
+                <= merge_radius
+            ):
+                return index
+        records.append(record)
+        return len(records) - 1
+
+    nuclear_records: list[int | None] = [None] * coordinates.shape[0]
+    if "nuclei" in kinds:
+        untried(coordinates)
+        for atom, nucleus in enumerate(coordinates):
+            nuclear_records[atom] = refine(
+                nucleus, trust_radius=nuclear_trust_radius
+            )
+    sites = list(coordinates)
+    site_radii = list(sizes)
+    site_records = {index for index in nuclear_records if index is not None}
+    structural = tuple(kind for kind in kinds if kind != "nuclei")
+    pending = untried(np.vstack((seeds.select(structural), extra)))
+    for _ in range(max_rounds):
+        for seed in pending:
+            refine(seed)
+        new_sites = [
+            index
+            for index, record in enumerate(records)
+            if record.classification == "attractor_(3,-3)"
+            and index not in site_records
+        ]
+        if new_sites:
+            for index in new_sites:
+                position = records[index].coordinates
+                nearest = int(
+                    np.argmin(np.linalg.norm(coordinates - position, axis=1))
+                )
+                sites.append(position)
+                site_radii.append(float(sizes[nearest]))
+                site_records.add(index)
+            pending = untried(
+                structural_seeds(
+                    np.asarray(sites), np.asarray(site_radii), scale=scale
+                ).select(structural)
+            )
+            continue
+        rings = [
+            record.coordinates
+            for record in records
+            if record.classification == "ring_(3,+1)"
+        ]
+        cage_seeds = [coordinates.mean(axis=0)]
+        for first in range(len(rings)):
+            for second in range(first + 1, len(rings)):
+                cage_seeds.append(0.5 * (rings[first] + rings[second]))
+        pending = untried(np.asarray(cage_seeds))
+        if not pending.size:
+            break
+    else:
+        raise CriticalPointError(
+            f"critical-point seeding did not settle in {max_rounds} rounds"
+        )
+
+    order = sorted(
+        range(len(records)),
+        key=lambda index: (
+            _TYPE_ORDER.get(records[index].classification, 4),
+            records[index].classification,
+            tuple(records[index].coordinates),
+        ),
+    )
+    points = tuple(records[index] for index in order)
+    displacements = np.full(coordinates.shape[0], np.nan)
+    for atom, record_index in enumerate(nuclear_records):
+        if record_index is not None and (
+            records[record_index].classification == "attractor_(3,-3)"
+        ):
+            displacements[atom] = np.linalg.norm(
+                records[record_index].coordinates - coordinates[atom]
+            )
+    kinds_found = [point.classification for point in points]
+    counts = CriticalPointCounts(
+        *(kinds_found.count(name) for name in _TYPE_ORDER)
+    )
+    degenerate = tuple(
+        index
+        for index, name in enumerate(kinds_found)
+        if name not in _TYPE_ORDER
+    )
+    suspect: list[tuple[int, int]] = []
+    for first in range(len(points)):
+        for second in range(first + 1, len(points)):
+            distance = np.linalg.norm(
+                points[first].coordinates - points[second].coordinates
+            )
+            if (
+                kinds_found[first] == kinds_found[second]
+                and merge_radius < distance < suspect_radius
+            ):
+                suspect.append((first, second))
+    inward, target = _boundary_flux(field, corners, boundary_samples)
+    value = counts.n - counts.b + counts.r - counts.c
+    return CriticalPointTopology(
+        points=points,
+        counts=counts,
+        poincare_hopf=value,
+        poincare_hopf_target=target,
+        poincare_hopf_satisfied=(
+            target is not None and not degenerate and value == target
+        ),
+        boundary_inward_fraction=inward,
+        degenerate=degenerate,
+        suspect=tuple(suspect),
+        failed_seeds=tuple(failures),
+        nuclear_displacements=displacements,
+        bounds=corners,
+    )
+
+
 def _merge_points(points: np.ndarray, radius: float) -> np.ndarray:
     if not np.isfinite(radius) or radius <= 0.0:
         raise CriticalPointError("merge radius must be finite and positive")
@@ -865,10 +1237,13 @@ def _merge_points(points: np.ndarray, radius: float) -> np.ndarray:
 __all__ = [
     "SEED_KINDS",
     "CriticalPoint",
+    "CriticalPointCounts",
     "CriticalPointError",
+    "CriticalPointTopology",
     "HessianEstimate",
     "StructuralSeeds",
     "covalent_radii",
+    "critical_point_topology",
     "find_axis_brackets",
     "grid_candidate_seeds",
     "molecular_structural_seeds",

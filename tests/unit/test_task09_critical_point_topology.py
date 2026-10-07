@@ -7,12 +7,15 @@ import pytest
 from pyscf import gto
 from pyscf.data import radii as pyscf_radii
 
-from paim4c import critical_points
+from paim4c import critical_points, grid
 
 
 EDGE = 2.0
 TETRAHEDRON = (EDGE / (2.0 * np.sqrt(2.0))) * np.array(
     [[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]]
+)
+TRIANGLE = (EDGE / np.sqrt(3.0)) * np.array(
+    [[1.0, 0.0, 0.0], [-0.5, np.sqrt(0.75), 0.0], [-0.5, -np.sqrt(0.75), 0.0]]
 )
 _HEXAGON_ANGLES = np.pi / 6.0 + np.arange(6) * np.pi / 3.0
 HEXAGON = EDGE * np.column_stack(
@@ -106,3 +109,196 @@ def test_molecular_seeds_use_pyscf_covalent_radii_in_bohr():
     seeds = critical_points.molecular_structural_seeds(mol)
     assert seeds.edges == ((0, 1), (0, 2))
     assert np.allclose(seeds.nuclei, mol.atom_coords(unit="Bohr"))
+
+
+def _promolecule(centres, alpha_d2, sign=1.0):
+    """``sign * sum exp(-alpha |r - R_i|^2)`` with ``alpha = alpha_d2 / d^2``."""
+    alpha = alpha_d2 / EDGE**2
+
+    def field(points):
+        values = np.zeros(len(points))
+        gradients = np.zeros_like(points)
+        for centre in centres:
+            offset = points - centre
+            decay = np.exp(-alpha * np.sum(offset**2, axis=1))
+            values += decay
+            gradients += (-2.0 * alpha * decay)[:, None] * offset
+        return sign * values, sign * gradients
+
+    return field
+
+
+def _topology(centres, alpha_d2, **options):
+    field = _promolecule(centres, alpha_d2)
+    options.setdefault("support", lambda points: field(points)[0])
+    return critical_points.critical_point_topology(
+        field, centres, np.ones(len(centres)), **options
+    )
+
+
+def _of_type(topology, classification):
+    return np.array(
+        [
+            point.coordinates
+            for point in topology.points
+            if point.classification == classification
+        ]
+    ).reshape(-1, 3)
+
+
+def _assert_satisfied(topology, counts):
+    assert tuple(topology.counts) == counts
+    assert topology.poincare_hopf == 1
+    assert topology.poincare_hopf_target == 1
+    assert topology.poincare_hopf_satisfied
+    assert topology.boundary_inward_fraction == 1.0
+    assert topology.degenerate == ()
+    assert topology.suspect == ()
+    assert topology.failed_seeds == ()
+
+
+@pytest.mark.parametrize("alpha_d2", [8.0, 10.0, 12.0])
+def test_tetrahedron_promolecule_has_full_topology(alpha_d2):
+    topology = _topology(TETRAHEDRON, alpha_d2)
+    _assert_satisfied(topology, (4, 6, 4, 1))
+    assert np.linalg.norm(_of_type(topology, "cage_(3,+3)")) <= 1e-8
+    # Each ring point lies on the axis through the centroid and the centre
+    # of a face, opposite the vertex not in that face.
+    for ring in _of_type(topology, "ring_(3,+1)"):
+        opposite = TETRAHEDRON[np.argmin(TETRAHEDRON @ ring)]
+        assert np.linalg.norm(np.cross(ring, opposite)) <= 1e-8
+    # Nuclear maxima are refined, not snapped to the nuclei.
+    assert np.all(topology.nuclear_displacements > 0.0)
+    assert np.all(topology.nuclear_displacements < 0.01)
+
+
+@pytest.mark.parametrize("alpha_d2", [8.0, 10.0, 12.0])
+def test_triangle_promolecule_has_ring_at_centroid(alpha_d2):
+    topology = _topology(TRIANGLE, alpha_d2)
+    _assert_satisfied(topology, (3, 3, 1, 0))
+    assert np.linalg.norm(_of_type(topology, "ring_(3,+1)")) <= 1e-8
+
+
+@pytest.mark.parametrize(
+    ("centres", "alpha_d2"), [(TETRAHEDRON, 4.0), (TRIANGLE, 3.0)]
+)
+def test_threshold_centre_is_degenerate_and_check_fails(centres, alpha_d2):
+    # At alpha d^2 = 4 (tetrahedron) and 3 (triangle) the centroid Hessian
+    # has analytically zero eigenvalues, so the centre is located only to
+    # about the step tolerance.
+    topology = _topology(centres, alpha_d2)
+    centre = [
+        topology.points[index]
+        for index in topology.degenerate
+        if np.linalg.norm(topology.points[index].coordinates) <= 1e-6
+    ]
+    assert len(centre) == 1
+    assert centre[0].classification.startswith("degenerate")
+    assert topology.poincare_hopf_target == 1
+    assert not topology.poincare_hopf_satisfied
+
+
+def test_pair_seeds_alone_miss_the_tetrahedron_rings():
+    topology = _topology(TETRAHEDRON, 10.0, seed_kinds=("nuclei", "pairs"))
+    assert topology.counts.r == 0
+    assert topology.poincare_hopf != 1
+    assert not topology.poincare_hopf_satisfied
+
+
+def test_fused_ring_points_need_the_cycle_basis_seeds():
+    centres = _fused_hexagons()
+    with_rings = _topology(centres, 8.0)
+    _assert_satisfied(with_rings, (10, 11, 2, 0))
+    assert np.allclose(
+        _of_type(with_rings, "ring_(3,+1)"),
+        [[0.0, 0.0, 0.0], [2.0 * np.sqrt(3.0), 0.0, 0.0]],
+        atol=1e-8,
+    )
+    without_rings = _topology(
+        centres, 8.0, seed_kinds=("nuclei", "pairs", "triangles", "tetrahedra")
+    )
+    assert tuple(without_rings.counts) == (10, 11, 0, 0)
+    assert not without_rings.poincare_hopf_satisfied
+
+
+def test_grid_sweep_adds_no_critical_point():
+    structural = _topology(TETRAHEDRON, 10.0)
+    lattice = grid.CubeGrid(
+        origin=np.full(3, -1.5), step=np.full(3, 0.1), shape=(31, 31, 31)
+    )
+    _, gradients = _promolecule(TETRAHEDRON, 10.0)(lattice.points())
+    extra = critical_points.grid_candidate_seeds(lattice, gradients)
+    assert len(extra) > 15
+    swept = _topology(TETRAHEDRON, 10.0, extra_seeds=extra)
+    assert [point.classification for point in swept.points] == [
+        point.classification for point in structural.points
+    ]
+    for before, after in zip(structural.points, swept.points):
+        assert np.linalg.norm(before.coordinates - after.coordinates) <= 1e-6
+
+
+def test_field_approaching_zero_from_below_has_target_minus_one():
+    field = _promolecule(TETRAHEDRON, 10.0, sign=-1.0)
+    topology = critical_points.critical_point_topology(
+        field, TETRAHEDRON, np.ones(4), support=None
+    )
+    assert topology.boundary_inward_fraction == 0.0
+    assert topology.poincare_hopf_target == -1
+    assert tuple(topology.counts) == (1, 4, 6, 4)
+    assert topology.poincare_hopf == -1
+    assert topology.poincare_hopf_satisfied
+    assert np.all(np.isnan(topology.nuclear_displacements))
+
+
+def test_mixed_boundary_has_no_target():
+    promolecule = _promolecule(TETRAHEDRON, 10.0)
+
+    def tilted(points):
+        values, gradients = promolecule(points)
+        return values + 1e-3 * points[:, 0], gradients + [1e-3, 0.0, 0.0]
+
+    topology = critical_points.critical_point_topology(
+        tilted,
+        TETRAHEDRON,
+        np.ones(4),
+        support=lambda points: promolecule(points)[0],
+    )
+    assert 0.0 < topology.boundary_inward_fraction < 1.0
+    assert topology.poincare_hopf_target is None
+    assert not topology.poincare_hopf_satisfied
+
+
+def test_failed_seeds_are_recorded_not_raised():
+    topology = _topology(
+        TETRAHEDRON, 10.0, extra_seeds=np.array([[0.0, 0.0, 3.5]])
+    )
+    assert tuple(topology.counts) == (4, 6, 4, 1)
+    assert topology.poincare_hopf_satisfied
+    assert len(topology.failed_seeds) == 1
+    seed, message = topology.failed_seeds[0]
+    assert np.array_equal(seed, [0.0, 0.0, 3.5])
+    assert "floor" in message
+
+
+def test_support_must_be_explicit():
+    field = _promolecule(TETRAHEDRON, 10.0)
+    with pytest.raises(TypeError, match="support"):
+        critical_points.critical_point_topology(field, TETRAHEDRON, np.ones(4))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"merge_radius": 2e-4},
+        {"merge_radius": 0.0},
+        {"suspect_radius": 1e-5},
+        {"nuclear_trust_radius": 0.0},
+        {"boundary_samples": 0},
+        {"max_rounds": 0},
+        {"seed_kinds": ("pairs", "midpoints")},
+        {"extra_seeds": np.zeros(3)},
+    ],
+)
+def test_topology_rejects_invalid_options(options):
+    with pytest.raises(critical_points.CriticalPointError):
+        _topology(TETRAHEDRON, 10.0, **options)
