@@ -112,7 +112,7 @@ def test_molecular_seeds_use_pyscf_covalent_radii_in_bohr():
 
 
 def _promolecule(centres, alpha_d2, sign=1.0):
-    """``sign * sum exp(-alpha |r - R_i|^2)`` with ``alpha = alpha_d2 / d^2``."""
+    """``sign * sum exp(-alpha |r - R_i|^2)``, ``alpha = alpha_d2 / d^2``."""
     alpha = alpha_d2 / EDGE**2
 
     def field(points):

@@ -186,7 +186,7 @@ def _classification(
 
 
 def _newton_step_norm(hessian: np.ndarray, gradient: np.ndarray) -> float:
-    """Return ``|H^-1 g|``; infinite if ``H`` has an exactly zero eigenvalue."""
+    """Return ``|H^-1 g|``; infinite if ``H`` has an exact zero eigenvalue."""
     eigenvalues, vectors = np.linalg.eigh(hessian)
     if np.any(eigenvalues == 0.0):
         return float(np.inf)
@@ -945,7 +945,10 @@ class CriticalPointTopology:
     every sampled boundary point the indices of ``-grad f`` sum to the Euler
     characteristic 1, so ``n - b + r - c = 1``. If it points outward
     everywhere, as for a field approaching zero from below, the target is
-    -1. A mixed boundary gives no target (``None``).
+    -1. A mixed boundary gives no target (``None``). A sample with an
+    exactly zero normal gradient, as where the field underflows with a
+    large ``boundary_padding``, counts as neither inward nor outward and
+    so also gives ``None``.
 
     ``poincare_hopf_satisfied`` requires a target, no degenerate point, and
     ``poincare_hopf == poincare_hopf_target``. Agreement is necessary but
@@ -1022,6 +1025,13 @@ def _boundary_flux(
     corners: tuple[np.ndarray, np.ndarray],
     samples: int,
 ) -> tuple[float, int | None]:
+    """Return the inward fraction and Poincaré–Hopf target of the box.
+
+    The gradient is sampled at cell-centred points on each face. A sample
+    whose normal gradient is exactly zero, as where the field underflows
+    far from the atoms with a large ``boundary_padding``, counts as neither
+    inward nor outward, so the target becomes ``None``.
+    """
     lower, upper = corners
     fractions = (np.arange(samples) + 0.5) / samples
     first, second = (
